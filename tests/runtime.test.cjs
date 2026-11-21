@@ -127,6 +127,8 @@ test('an opted-in agent run expires while MCP is still connected', { timeout: 12
   const launch = await s.tool('run', { argv: idle, ttl: 1 });
   const cli = await call('--agent', 'run', '--ttl', '1', '--', ...idle);
   for (const run of [launch, cli]) {
+    assert.deepEqual(run.lifetime, { ttl: 1 });
+    assert.deepEqual((await s.tool('ps', { target: run.id })).lifetime, run.lifetime);
     const done = await call('wait', run.id, '--timeout', '4');
     assert.equal(done.status, 'stopped');
     assert.equal(done.stopped_by, 'agent');
@@ -144,11 +146,15 @@ test('MCP EOF stops only that connection’s opted-in generations before drainin
   const human = await call('run', '--name', 'human', '--', ...idle);
   const reused = await a.tool('run', { name: 'human', argv: idle, ttl: 1, stop_with_session: true });
   assert.equal(human.id, reused.id);
+  assert.equal(reused.lifetime, undefined);
   const persistent = await a.tool('run', { argv: idle });
   const owned = await a.tool('run', { argv: idle, stop_with_session: true });
+  assert.deepEqual(owned.lifetime, { stop_with_session: true });
   const other = await b.tool('run', { argv: idle, stop_with_session: true });
   const prior = await a.tool('run', { name: 'restarted', argv: idle, stop_with_session: true });
   const next = await call('restart', prior.id);
+  assert.equal(next.lifetime, undefined);
+  assert.equal((await a.tool('ps', { target: next.id, detail: true })).lifetime, undefined);
   const waiting = a.tool('wait', { target: persistent.id, timeout: 10 });
   await a.request('ping', {});
   const closed = a.close();

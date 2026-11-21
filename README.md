@@ -2,7 +2,7 @@
 
 See what your coding agents started. Follow the logs. Take control.
 
-Runfader is a local process console for developers and coding agents. The Rust CLI, stdio MCP server and VS Code sidebar share run IDs and logs for each workspace. A run survives the CLI or chat that launched it. The first packaged target is Windows x64.
+Runfader is a local process console for developers and coding agents. The Rust CLI, stdio MCP server and VS Code sidebar share run IDs and logs for each workspace. Runs survive the launching client by default. The first packaged target is Windows x64.
 
 ## Try it
 
@@ -41,7 +41,21 @@ MCP returns short run records. `ps` lists the newest 20 runs by default. Use `ta
 
 The optional CLI fallback skill ships in `skills/runfader/SKILL.md` in the source tree and VSIX. Install that folder in a client's skills directory if it uses the CLI. MCP works independently of the skill.
 
+### Waiting and diagnosing runs
+
+For startup, call `wait_for` with a run ID and exactly one condition. For example, `{"target":"RUN_ID","pattern":"^ready","cursor":0,"timeout":20}` includes retained output from startup. Omit `cursor` to watch new lines. `{"target":"RUN_ID","port":8000}` waits for a listening socket owned by the run, and `{"target":"RUN_ID","exit":true}` waits for completion. The timeout is in seconds (default 15, maximum 120). The result reports the outcome, current status and matching line or port. On a timeout or early exit it can include a short log tail. Set `tail_lines` to choose its size.
+
+For a Python traceback, try `logs` with `{"target":"RUN_ID","level":"error","lines":24}`. For a specific error, use `grep` with a regular expression and `context` to include neighboring lines. Line mode returns up to 30 lines by default (maximum 100). `since` is an inclusive Unix timestamp in milliseconds, measured when Runfader received the first byte of a line. Older untimed output is skipped for time filtering and flagged with `timestamps_missing`. Tail searches cover the newest 1 MiB. To search older retained output, page forward from `cursor:0`. Lines over 16 KiB are skipped with a count. The original byte cursor and `max_bytes` mode remain available.
+
+`ps` can return `ports`, the TCP listeners observed for the managed process tree on Windows or Linux, and `urls`, loopback HTTP(S) origins found in the most recent 8 KiB of output. A URL can refer to a dependency or an earlier listener. Use `wait_for` with `port` to check current ownership. On Windows, runs launched by older supervisors can report ports for their verified main PID. Launching with 0.6 enables descendant lookup. Query a known process directly with MCP `ps` and `target` or CLI `runfader ps RUN_ID`.
+
 Developers can pin a run from its context menu or with `runfader pin NAME`. MCP and agent-mode CLI operations respect pins. Pins coordinate cooperating local clients. During restart the child inherits its original arguments, directory and complete launch environment, including unset variables. Windows encrypts the private snapshot with user-scoped DPAPI. On Unix the snapshot is a mode-0600 file inside private run storage and may contain credentials. Runs created before 0.4 use the restarting caller’s environment once to establish their first snapshot.
+
+### Temporary agent processes
+
+On MCP `run`, `run_task` or `up`, set `ttl` to a positive number of whole seconds or set `stop_with_session: true`. For example, `{"name":"preview","argv":["node","preview.js"],"ttl":600,"stop_with_session":true}` starts a preview for up to ten minutes and requests shutdown sooner if its MCP connection closes. Both conditions use the run's configured shutdown rule. A worker configured to drain can continue past the deadline while it finishes. The CLI also supports `runfader --agent run --ttl 600 -- node preview.js`.
+
+Session lifetime follows this specific stdio connection, including an unexpected server exit. Two connections using the same client name are independent. The launch response and `ps` show an effective `lifetime` field when a policy is active. Reusing an active run keeps its existing policy. A restart creates a persistent successor. A human pin or a claim by another group defers automatic shutdown. An expired run becomes eligible again when the pin or other claim is released.
 
 ## Groups and dependencies
 
@@ -118,7 +132,7 @@ With stable Rust (MSVC target), Visual Studio C++ build tools and Node.js 22 ava
 ~~~powershell
 cargo build --release --locked
 cargo clippy --all-targets --locked -- -D warnings
-node --test tests/workflow.test.cjs tests/runtime.test.cjs
+node --test "tests/*.test.cjs"
 ./scripts/package.ps1
 ./scripts/test-extension.ps1
 ~~~

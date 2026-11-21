@@ -137,6 +137,9 @@ fn brief(run: &Run) -> Value {
     if let Some(client) = &run.client {
         row["client"] = json!(client);
     }
+    if let Some(lifetime) = &run.lifetime {
+        row["lifetime"] = json!(lifetime);
+    }
     if let Some(err) = &run.error {
         row["error"] = json!(err.chars().take(240).collect::<String>());
     }
@@ -343,7 +346,7 @@ pub fn serve(mut project: Project) -> Result<()> {
                                 .filter(|v| VERSIONS.contains(v))
                                 .unwrap_or(VERSIONS[0]);
                             Ok(
-                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project servers, workers and long-running checks so the developer can see them. Discover project tasks with list_tasks, then run_task by exact name. Look up an existing named run with ps before starting it. Restart the managed instance when requested; leave human pins in place. For a configured group use plan and up. To author a project map, put launch dependencies in runfader.json and labeled runtime links in runfader.map.json (links with from, to, label). Read logs incrementally with the run ID and next_cursor; wait for completion instead of repeatedly polling."}),
+                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project processes so the developer can see them. Discover tasks with list_tasks and launch by exact name with run_task. Use ps to find an existing run and its ports. Use wait_for with the run ID for readiness (pattern and cursor:0 for startup, or port), or exit:true for completion. Use logs with grep or level:error for diagnostics and next_cursor for more output. Add ttl in seconds or stop_with_session to agent-only watchers. Respect human pins and use restart for a new generation. Use plan and up for configured groups. Put launch dependencies in runfader.json and labeled runtime links in runfader.map.json."}),
                             )
                         }
                         Some("ping") => Ok(json!({})),

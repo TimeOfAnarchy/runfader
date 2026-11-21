@@ -18,6 +18,14 @@ pub struct Lifetime {
     group: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LifetimeInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_with_session: Option<bool>,
+}
+
 impl Lifetime {
     pub fn new(ttl: Option<u64>, session: Option<String>) -> Result<Self> {
         ensure!(ttl != Some(0), "ttl must be a positive integer in seconds");
@@ -28,8 +36,19 @@ impl Lifetime {
         })
     }
 
+    pub fn enabled(&self) -> bool {
+        self.ttl.is_some() || self.session.is_some()
+    }
+
+    pub fn info(&self) -> Option<LifetimeInfo> {
+        self.enabled().then(|| LifetimeInfo {
+            ttl: self.ttl,
+            stop_with_session: self.session.is_some().then_some(true),
+        })
+    }
+
     pub fn set_group(&mut self, name: &str) {
-        if self.ttl.is_some() || self.session.is_some() {
+        if self.enabled() {
             self.group = Some(name.to_owned());
         }
     }
@@ -43,7 +62,7 @@ impl Lifetime {
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
-        if self.ttl.is_some() || self.session.is_some() {
+        if self.enabled() {
             write_json(&dir.join(POLICY), self)?;
         }
         Ok(())

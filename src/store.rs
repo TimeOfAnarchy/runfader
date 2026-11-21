@@ -32,6 +32,8 @@ pub struct Run {
     pub actor: Actor,
     #[serde(default)]
     pub client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<crate::lifetime::LifetimeInfo>,
     pub created_ms: u64,
     pub previous: Option<String>,
     pub log_path: PathBuf,
@@ -320,7 +322,7 @@ impl Project {
                 }
             }
         }
-        let use_lifetime = actor == Actor::Agent && previous.is_none();
+        let use_lifetime = actor == Actor::Agent && previous.is_none() && self.lifetime.enabled();
         if use_lifetime {
             self.lifetime.ensure_connected(self)?;
         }
@@ -344,6 +346,11 @@ impl Project {
             cwd: crate::lifecycle::display_path(&cwd),
             actor,
             client: self.client.clone(),
+            lifetime: if use_lifetime {
+                self.lifetime.info()
+            } else {
+                None
+            },
             created_ms,
             previous: previous.map(|r| r.id.clone()),
             log_path: dir.join("output.log"),

@@ -11,4 +11,8 @@ For CLI-only clients, start in the project root. Use `runfader --agent --json ps
 
 Use the returned run ID when waiting or reading logs. With MCP, request more bytes only when the short tail misses a relevant event. Continue from `next_cursor` on the same run. Report its name and exit status so the developer can find it in the panel.
 
+For readiness, use MCP `wait_for` with the run ID and one of `pattern`, `port`, or `exit: true`. Set `cursor: 0` to include an early startup message. For a traceback use `logs` with `level: "error"`; for a known message use `grep`. A run's `ps` result can include owned listening ports and loopback URLs found in its recent output.
+
+When launching an agent-only preview or watcher, choose `ttl` in seconds or `stop_with_session: true` if its lifetime should follow the MCP connection. Shared project services default to persistent. Reusing a run preserves its existing lifetime.
+
 For a workspace process map, put launch dependencies in `runfader.json` under `services.<id>.depends_on`. In the optional sibling `runfader.map.json`, use `nodes.<id>` for label, description and an exact VS Code task label in `task`. Add confirmed runtime relationships as `links` entries with `from`, `to` and a short `label`. Choose stable service IDs and leave coordinates to the viewer.
