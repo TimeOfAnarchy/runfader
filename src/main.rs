@@ -1,4 +1,5 @@
 mod catalog;
+mod endpoints;
 mod environment;
 mod lifecycle;
 mod logstore;
@@ -44,8 +45,8 @@ enum Action {
         #[arg(required = true, last = true)]
         argv: Vec<String>,
     },
-    /// Show current and previous runs.
-    Ps,
+    /// Show runs with observed TCP ports and local log URLs.
+    Ps { target: Option<String> },
     /// Preview removal of older completed runs. Use --apply to remove them.
     Prune {
         #[arg(long, default_value_t = 100)]
@@ -135,7 +136,19 @@ fn execute() -> Result<()> {
         Action::Mcp => return mcp::serve(project),
         Action::Supervise { id } => return project.supervise(&id),
         Action::Location => json!(lifecycle::display_path(&project.storage)),
-        Action::Ps => json!(project.list()?),
+        Action::Ps { target } => {
+            if let Some(target) = target {
+                let run = project.resolve(&target)?;
+                endpoints::ps(&project, &[run], true, |run| json!(run)).remove(0)
+            } else {
+                json!(endpoints::ps(
+                    &project,
+                    &project.list()?,
+                    false,
+                    |run| json!(run)
+                ))
+            }
+        }
         Action::Prune { keep, apply } => json!(project.prune(keep, apply)?),
         Action::ListTasks { query } => {
             catalog::Catalog::load(&project)?.list(&project, &query, 0, usize::MAX)
@@ -249,6 +262,14 @@ fn print_result(value: &Value) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
+        if let Some(ports) = value["ports"].as_array() {
+            let ports = ports.iter().map(Value::to_string).collect::<Vec<_>>();
+            println!("  TCP listening  {}", ports.join(", "));
+        }
+        if let Some(urls) = value["urls"].as_array() {
+            let urls = urls.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+            println!("  URLs from log  {}", urls.join(", "));
+        }
         if let Some(error) = value["error"].as_str() {
             eprintln!("{error}");
         }

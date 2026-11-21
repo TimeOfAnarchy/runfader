@@ -280,8 +280,13 @@ test('group shutdown preserves dependency order while a helper fails and a worke
 
 test('a surviving descendant keeps its generation stopping after its parent exits', { timeout: 12000 }, async (t) => {
   const { root, call } = await fixture(t, { RUNFADER_TEST_NODE: process.execPath });
+  await fs.writeFile(path.join(root, 'draining-listener.cjs'), `
+    const server = require('node:net').createServer().listen(0, '127.0.0.1', () => {
+      console.log('port=' + server.address().port);
+    });
+  `);
   const parent = [
-    "const child=require('node:child_process').spawn(process.execPath, ['-e','setInterval(()=>{},1000)'], {stdio:'ignore'});",
+    "const child=require('node:child_process').spawn(process.execPath, ['draining-listener.cjs'], {stdio:'inherit'});",
     "console.log('child=' + child.pid);",
     "setInterval(()=>{if(require('node:fs').existsSync('exit-parent'))process.exit(0)},40);",
   ].join('\n');
@@ -289,7 +294,7 @@ test('a surviving descendant keeps its generation stopping after its parent exit
   // Use a foreground launcher that deliberately leaves its descendant running.
   const argv = process.platform === 'win32' ? [
     'powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
-    "$p = [Diagnostics.ProcessStartInfo]::new($env:RUNFADER_TEST_NODE, '-e \"setInterval(()=>{},1000)\"'); $p.UseShellExecute = $false; $c = [Diagnostics.Process]::Start($p); Write-Output ('child=' + $c.Id); while (!(Test-Path -LiteralPath 'exit-parent')) { Start-Sleep -Milliseconds 40 }",
+    "$p = [Diagnostics.ProcessStartInfo]::new($env:RUNFADER_TEST_NODE, 'draining-listener.cjs'); $p.UseShellExecute = $false; $c = [Diagnostics.Process]::Start($p); Write-Output ('child=' + $c.Id); while (!(Test-Path -LiteralPath 'exit-parent')) { Start-Sleep -Milliseconds 40 }",
   ] : [process.execPath, '-e', parent];
   await fs.writeFile(path.join(root, 'runfader.json'), JSON.stringify({ services: { tree: {
     argv,
@@ -297,10 +302,14 @@ test('a surviving descendant keeps its generation stopping after its parent exit
   } } }));
   const [r] = await call('up', 'tree');
   const child = Number((await output(call, r.id, /child=\d+/)).match(/child=(\d+)/)[1]);
+  const port = Number((await output(call, r.id, /port=\d+/)).match(/port=(\d+)/)[1]);
   await call('stop', r.id, '--no-wait');
   assert.equal((await call('wait', r.id, '--timeout', '1')).status, 'stopping');
   assert.throws(() => process.kill(r.pid, 0), { code: 'ESRCH' });
   assert.doesNotThrow(() => process.kill(child, 0));
+  if (['win32', 'linux'].includes(process.platform)) {
+    assert.deepEqual((await call('ps', r.id)).ports, [port]);
+  }
   assert.equal((await call('stop', r.id, '--force')).stop_method, 'forced');
   if (process.platform === 'linux') {
     const stat = await fs.readFile('/proc/' + child + '/stat', 'utf8').catch(() => '');

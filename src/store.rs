@@ -380,6 +380,16 @@ impl Project {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
+            #[cfg(target_os = "linux")]
+            unsafe {
+                // Anchor the child's separate process group to a private
+                // session even if its leader exits during shutdown.
+                command.pre_exec(|| match libc::setsid() {
+                    -1 => Err(std::io::Error::last_os_error()),
+                    _ => Ok(()),
+                });
+            }
+            #[cfg(not(target_os = "linux"))]
             command.process_group(0);
         }
         #[cfg(windows)]
@@ -452,9 +462,11 @@ impl Project {
             None
         };
         #[cfg(windows)]
-        let job = crate::windows_job::contain_supervisor()?;
+        let job = crate::windows_job::contain_supervisor(dir)?;
         #[cfg(windows)]
         let private_console = crate::windows_job::private_console();
+        #[cfg(any(windows, target_os = "linux"))]
+        crate::endpoints::record_scope(dir);
         let (reader, writer) = std::io::pipe()?;
         let err = writer.try_clone()?;
         let hook_output = writer.try_clone()?;

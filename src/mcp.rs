@@ -36,7 +36,7 @@ fn tools() -> Vec<Value> {
     );
     add(
         "ps",
-        "Find a run by name or ID, or list recent runs newest first (20 per page by default). Set detail for full command and paths.",
+        "Find a run by name or ID, or list recent runs newest first (20 per page by default). ports are observed listening TCP ports. urls are local HTTP(S) origins from logs. Set detail for full command and paths.",
         json!({"target":string,"detail":{"type":"boolean"},"active_only":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0}}),
         &[],
     );
@@ -178,7 +178,8 @@ fn call(project: &Project, name: &str, args: &Value) -> Result<Value> {
             let detail = flag("detail")?.unwrap_or(false);
             let present = |r: &Run| if detail { json!(r) } else { brief(r) };
             if args.get("target").is_some() {
-                present(&project.resolve(param("target")?)?)
+                let run = project.resolve(param("target")?)?;
+                crate::endpoints::ps(project, &[run], true, present).remove(0)
             } else {
                 let limit = num("limit")?.unwrap_or(20);
                 ensure!(
@@ -193,9 +194,8 @@ fn call(project: &Project, name: &str, args: &Value) -> Result<Value> {
                     .filter(|r| !active || r.active())
                     .skip(offset)
                     .take(limit as usize)
-                    .map(|r| present(&r))
                     .collect();
-                json!(rows)
+                json!(crate::endpoints::ps(project, &rows, false, present))
             }
         }
         "logs" => json!(project.plain_logs(

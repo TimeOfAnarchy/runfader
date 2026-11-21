@@ -1,0 +1,177 @@
+use super::{Ports, Project, Run, Scope};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{BufRead, BufReader},
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+};
+
+struct Stat {
+    state: u8,
+    group: u32,
+    session: u32,
+    start: u64,
+}
+
+impl Stat {
+    fn read(process: &Path) -> Option<Self> {
+        let bytes = fs::read(process.join("stat")).ok()?;
+        // The parenthesized command can contain spaces, ')' and non-UTF-8 bytes.
+        let end = bytes.iter().rposition(|&b| b == b')')?;
+        let mut fields = std::str::from_utf8(&bytes[end + 1..])
+            .ok()?
+            .split_whitespace();
+        let state = fields.next()?.as_bytes()[0];
+        let group = fields.nth(1)?.parse().ok()?;
+        let session = fields.next()?.parse().ok()?;
+        let start = fields.nth(15)?.parse().ok()?;
+        Some(Self {
+            state,
+            group,
+            session,
+            start,
+        })
+    }
+
+    fn live(&self) -> bool {
+        !matches!(self.state, b'Z' | b'X' | b'x')
+    }
+}
+
+enum Anchor {
+    Session(Scope),
+    Leader { pid: u32, start: u64 },
+}
+
+impl Anchor {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Session(scope) => Stat::read(Path::new(&format!("/proc/{}", scope.pid)))
+                .is_some_and(|stat| {
+                    stat.live() && stat.start == scope.start && stat.session == scope.pid
+                }),
+            Self::Leader { pid, start } => Stat::read(Path::new(&format!("/proc/{pid}")))
+                .is_some_and(|stat| stat.group == *pid && stat.start == *start),
+        }
+    }
+
+    fn matches(&self, stat: &Stat) -> bool {
+        match self {
+            Self::Session(scope) => stat.session == scope.pid,
+            Self::Leader { .. } => true,
+        }
+    }
+}
+
+fn tcp_ports() -> HashMap<u64, u16> {
+    let mut sockets = HashMap::new();
+    for path in ["/proc/self/net/tcp", "/proc/self/net/tcp6"] {
+        let Ok(file) = File::open(path) else { continue };
+        for line in BufReader::new(file).lines().map_while(Result::ok).skip(1) {
+            let mut fields = line.split_whitespace();
+            let Some(local) = fields.nth(1) else { continue };
+            // Linux TCP_LISTEN is state 0A. Inodes tie rows to a process's open FDs.
+            if fields.nth(1) != Some("0A") {
+                continue;
+            }
+            if let Some((_, port)) = local.rsplit_once(':')
+                && let Ok(port) = u16::from_str_radix(port, 16)
+                && let Some(inode) = fields.nth(5).and_then(|field| field.parse().ok())
+            {
+                sockets.insert(inode, port);
+            }
+        }
+    }
+    sockets
+}
+
+fn socket_inode(fd: PathBuf) -> Option<u64> {
+    fs::read_link(fd)
+        .ok()?
+        .to_str()?
+        .strip_prefix("socket:[")?
+        .strip_suffix(']')?
+        .parse()
+        .ok()
+}
+
+pub(super) fn ports(project: &Project, runs: &[Run]) -> Ports {
+    let mut groups = HashMap::new();
+    for (row, run) in runs.iter().enumerate().filter(|(_, run)| run.active()) {
+        let Some(pid) = run.pid else { continue };
+        let anchor = match Scope::read(project, run) {
+            Some(scope) => Anchor::Session(scope),
+            None => {
+                let Some(start) = run.process_start else {
+                    continue;
+                };
+                Anchor::Leader { pid, start }
+            }
+        };
+        if anchor.valid() {
+            groups.insert(pid, (row, anchor));
+        }
+    }
+    let mut found = Ports::new();
+    if groups.is_empty() {
+        return found;
+    }
+    let listeners = tcp_ports();
+    if listeners.is_empty() {
+        return found;
+    }
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in processes.flatten() {
+        if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(stat) = Stat::read(&path) else {
+            continue;
+        };
+        let Some((row, anchor)) = groups.get(&stat.group) else {
+            continue;
+        };
+        if !stat.live() || !anchor.matches(&stat) {
+            continue;
+        }
+        // Relative lookups through the proc directory handle cannot silently
+        // switch to a different process if its numeric PID is reused.
+        let Ok(process) = File::open(path) else {
+            continue;
+        };
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", process.as_raw_fd()));
+        if !same_member(&pinned, &stat) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(pinned.join("fd")) else {
+            continue;
+        };
+        let open: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| socket_inode(entry.path()))
+            .filter_map(|inode| listeners.get(&inode).copied())
+            .collect();
+        if !open.is_empty() && same_member(&pinned, &stat) {
+            found.entry(*row).or_default().extend(open);
+        }
+    }
+    for (_, (row, anchor)) in groups {
+        if !anchor.valid() {
+            found.remove(&row);
+        }
+    }
+    found
+}
+
+fn same_member(path: &Path, original: &Stat) -> bool {
+    Stat::read(path).is_some_and(|stat| {
+        stat.live()
+            && stat.group == original.group
+            && stat.session == original.session
+            && stat.start == original.start
+    })
+}
