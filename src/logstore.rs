@@ -302,11 +302,12 @@ impl<'a> Snapshot<'a> {
                     from = checkpoint * STRIDE;
                 }
             }
-            if from == 0 && !exact_legacy {
-                // Old runs lack checkpoints. Bound the replay used by line
-                // queries; ordinary ANSI sequences fit within this lookback.
-                from = offset.saturating_sub(STRIDE);
-            }
+        }
+        if !exact_legacy && offset - from > STRIDE {
+            // Legacy runs can lack a nearby checkpoint. Ordinary ANSI
+            // sequences fit in this lookback; byte mode keeps exact replay.
+            from = offset - STRIDE;
+            state = NORMAL;
         }
         let mut file = File::open(&part.path)?;
         file.seek(SeekFrom::Start(from))?;
@@ -464,11 +465,41 @@ fn read_page(
     })
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
+
     #[test]
+    fn bounds_ansi_replay_with_a_stale_checkpoint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("output.log");
+        let offset = STRIDE * 3;
+        let mut bytes = vec![b'x'; offset as usize];
+        bytes[..4].copy_from_slice(b"\x1b]0;");
+        fs::write(&path, bytes)?;
+        fs::write(dir.path().join("ansi-0.idx"), [STRING])?;
+        let snapshot = Snapshot {
+            dir: dir.path(),
+            parts: vec![Part {
+                path,
+                base: 0,
+                len: offset,
+                initial: NORMAL,
+                end: STRING,
+            }],
+            oldest: 0,
+            size: offset,
+            _lock: lock_file(&dir.path().join("log.lock"))?,
+        };
+        assert_eq!(snapshot.ansi_state(offset, true)?, STRING);
+        assert_eq!(snapshot.ansi_state(offset, false)?, NORMAL);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn rotates_while_viewer_denies_delete_sharing() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let active = dir.path().join("output.log");

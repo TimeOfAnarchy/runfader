@@ -206,3 +206,23 @@ test('line reads survive rotation and report skipped oversized records', async (
   assert.equal(log.text, 'after\n');
   assert.equal(log.omitted_long_lines, 1);
 });
+
+test('error filtering honors explicit structured severity over message text', async (t) => {
+  const f = await fixture(t);
+  const json = [
+    { level: 'error', msg: 'broken' },
+    { level: 'info', msg: 'saw ERROR in sample' },
+    { levelname: 'ERROR', message: 'python failure' },
+    { severity: 'WARN', msg: ' ERROR in sample' },
+    { severity: 'Critical', message: 'database down' },
+    { level: 50, severity: 'fatal', msg: 'server down' },
+  ].map((line) => JSON.stringify(line));
+  const traceback = 'Traceback (most recent call last):';
+  const output = [...json, traceback].join('\n');
+  const target = await f.run('console.log(' + JSON.stringify(output) + ')');
+  await f.tool('wait_for', { target, exit: true });
+  const errors = await f.tool('logs', { target, level: 'error', context: 0 });
+  assert.deepEqual(errors.text.trimEnd().split('\n'), [
+    json[0], json[2], json[4], json[5], traceback,
+  ]);
+});
