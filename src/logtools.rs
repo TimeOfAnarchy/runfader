@@ -5,6 +5,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::VecDeque,
     sync::LazyLock,
@@ -25,11 +26,55 @@ static ERROR_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?ix)^(?:[ \t]*(?:error|fatal|critical|panic|traceback)\b|[ \t]*[\w.]+(?-i:Error|Exception)\b|thread\ .+\ panicked\ at)"#,
         r#"|\[(?:error|fatal|critical|panic)\]"#,
-        r#"|\b(?:level[=:]\s*|["']level["']\s*:\s*["'])(?:error|fatal|critical|panic)\b"#,
+        r#"|\blevel[=:]\s*(?:error|fatal|critical|panic)\b"#,
         r#"|(?:^|\s)(?-i:ERROR|FATAL|CRITICAL|PANIC)(?:$|[\s:])"#,
     ))
     .expect("valid error-level regex")
 });
+
+fn structured_error(line: &str) -> Option<bool> {
+    if !line.trim_start().starts_with('{') {
+        return None;
+    }
+    let object = serde_json::from_str::<Value>(line).ok()?;
+    ["level", "levelname", "severity"]
+        .into_iter()
+        .find_map(|key| {
+            match object
+                .get(key)?
+                .as_str()?
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "err" | "error" | "severe" | "critical" | "panic" | "fatal" | "alert" | "emerg"
+                | "emergency" => Some(true),
+                "trace" | "debug" | "verbose" | "info" | "information" | "notice" | "warn"
+                | "warning" | "success" => Some(false),
+                _ => None,
+            }
+        })
+}
+
+enum Filter<'a> {
+    Grep(&'a Regex),
+    Error,
+}
+
+impl Filter<'_> {
+    fn find(&self, line: &str) -> Option<usize> {
+        let regex: &Regex = match self {
+            Self::Grep(regex) => regex,
+            Self::Error => {
+                if let Some(error) = structured_error(line) {
+                    return error.then_some(0);
+                }
+                &ERROR_LINE
+            }
+        };
+        regex.find(line).map(|matched| matched.start())
+    }
+}
 
 fn compile(pattern: &str, param: &str) -> Result<Regex> {
     ensure!(
@@ -196,7 +241,8 @@ impl LogArgs {
         let pattern = grep.as_deref().map(|p| compile(p, "grep")).transpose()?;
         let filter = pattern
             .as_ref()
-            .or_else(|| level.as_ref().map(|_| &*ERROR_LINE));
+            .map(Filter::Grep)
+            .or_else(|| level.as_ref().map(|_| Filter::Error));
         let limit = lines.unwrap_or(30);
         let context = context.unwrap_or(if level.is_some() { 6 } else { 0 });
         ensure!(
@@ -283,7 +329,7 @@ fn query(
     run: &Run,
     cursor: Option<u64>,
     lines: usize,
-    filter: Option<&Regex>,
+    filter: Option<Filter<'_>>,
     since: Option<u64>,
     context: usize,
     include_active_fragment: bool,
@@ -315,8 +361,8 @@ fn query(
                 return Ok(true);
             }
         }
-        let hit = match filter {
-            Some(filter) => filter.find(&line.text).map(|m| m.start()),
+        let hit = match &filter {
+            Some(filter) => filter.find(&line.text),
             None => Some(0),
         };
         Ok(selection.add(line.text, hit))
