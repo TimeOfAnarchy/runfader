@@ -84,6 +84,20 @@ pub(crate) fn claimed_by_other_group(
         Some(name.as_str()) != owner && claims.iter().any(|claim| claim.id == id)
     }))
 }
+pub(crate) fn retire_claim(project: &Project, group: &str, id: &str) -> Result<()> {
+    let mut groups = claims(project)?;
+    if let Some(claims) = groups.get_mut(group) {
+        let before = claims.len();
+        claims.retain(|claim| claim.id != id || !claim.owned);
+        if before != claims.len() {
+            if claims.is_empty() {
+                groups.remove(group);
+            }
+            write_json(&project.storage.join("groups.json"), &groups)?;
+        }
+    }
+    Ok(())
+}
 pub fn restart_policy(project: &Project, run: &Run) -> Result<Option<Shutdown>> {
     if !run.manifest_service && run.shutdown.is_some() {
         return Ok(None);
