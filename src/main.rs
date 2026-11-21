@@ -2,6 +2,7 @@ mod catalog;
 mod endpoints;
 mod environment;
 mod lifecycle;
+mod lifetime;
 mod logstore;
 mod logtools;
 mod maintenance;
@@ -43,6 +44,9 @@ enum Action {
     Run {
         #[arg(long)]
         name: Option<String>,
+        /// Stop this agent launch after this many seconds.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        ttl: Option<u64>,
         #[arg(required = true, last = true)]
         argv: Vec<String>,
     },
@@ -127,7 +131,7 @@ fn main() {
 
 fn execute() -> Result<()> {
     let cli = Cli::parse();
-    let project = Project::open(cli.project.as_deref())?;
+    let mut project = Project::open(cli.project.as_deref())?;
     let actor = if cli.agent {
         Actor::Agent
     } else {
@@ -164,7 +168,9 @@ fn execute() -> Result<()> {
         }
         Action::Task { name } => json!(task::launch(&project, name, actor)?),
         Action::ExecuteTask { digest } => std::process::exit(task::execute(&project, &digest)?),
-        Action::Run { name, argv } => {
+        Action::Run { name, ttl, argv } => {
+            anyhow::ensure!(ttl.is_none() || cli.agent, "--ttl requires --agent");
+            project.lifetime = lifetime::Lifetime::new(ttl, None)?;
             json!(project.launch(name, argv, project.cwd.clone(), actor)?)
         }
         Action::Stop {

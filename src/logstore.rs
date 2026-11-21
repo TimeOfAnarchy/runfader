@@ -291,16 +291,16 @@ impl<'a> Snapshot<'a> {
         let mut state = part.initial;
         let mut from = 0;
         let block = offset / STRIDE;
-        if block > 0 {
-            if let Ok(mut index) = File::open(self.dir.join(format!("ansi-{}.idx", part.base))) {
-                let checkpoint = block.min(index.metadata()?.len());
-                if checkpoint > 0 {
-                    index.seek(SeekFrom::Start(checkpoint - 1))?;
-                    let mut at = [0];
-                    index.read_exact(&mut at)?;
-                    state = at[0];
-                    from = checkpoint * STRIDE;
-                }
+        if block > 0
+            && let Ok(mut index) = File::open(self.dir.join(format!("ansi-{}.idx", part.base)))
+        {
+            let checkpoint = block.min(index.metadata()?.len());
+            if checkpoint > 0 {
+                index.seek(SeekFrom::Start(checkpoint - 1))?;
+                let mut at = [0];
+                index.read_exact(&mut at)?;
+                state = at[0];
+                from = checkpoint * STRIDE;
             }
         }
         if !exact_legacy && offset - from > STRIDE {

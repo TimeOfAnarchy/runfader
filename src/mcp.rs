@@ -1,5 +1,6 @@
 use crate::{
     catalog::{Catalog, Parameters},
+    lifetime::{Lifetime, Session},
     logtools::{LogArgs, WaitArgs},
     services,
     store::{Actor, Project, Run},
@@ -13,6 +14,8 @@ use std::path::PathBuf;
 fn tools() -> Vec<Value> {
     let string = json!({"type":"string","minLength":1});
     let target = json!({"target":string});
+    let ttl = json!({"type":"integer","minimum":1,"description":"Stop a newly launched run after this many seconds."});
+    let stop_with_session = json!({"type":"boolean","description":"Stop a newly launched run when this MCP connection ends."});
     let mut specs = Vec::new();
     let mut add = |name: &str, description: &str, properties: Value, required: &[&str]| {
         specs.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}));
@@ -26,13 +29,13 @@ fn tools() -> Vec<Value> {
     add(
         "run_task",
         "Launch a task from list_tasks by its exact name. Reuses matching active services. Returns run IDs for logs and wait.",
-        json!({"name":string,"inputs":{"type":"object","additionalProperties":{"type":"string"}},"file":string}),
+        json!({"name":string,"inputs":{"type":"object","additionalProperties":{"type":"string"}},"file":string,"ttl":ttl,"stop_with_session":stop_with_session}),
         &["name"],
     );
     add(
         "run",
         "Launch a background executable with literal arguments. An active matching name is reused.",
-        json!({"name":string,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string}),
+        json!({"name":string,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string,"ttl":ttl,"stop_with_session":stop_with_session}),
         &["argv"],
     );
     add(
@@ -88,14 +91,16 @@ fn tools() -> Vec<Value> {
         target,
         &["target"],
     );
+    add(
+        "up",
+        "Start a configured service or group and its dependencies.",
+        json!({"service":string,"ttl":ttl,"stop_with_session":stop_with_session}),
+        &["service"],
+    );
     for (name, description) in [
         (
             "plan",
             "Show the dependency order without starting anything.",
-        ),
-        (
-            "up",
-            "Start a configured service or group and its dependencies.",
         ),
         ("down", "Stop only runs owned exclusively by this group."),
     ] {
@@ -138,7 +143,36 @@ fn brief(run: &Run) -> Value {
     row
 }
 
-fn call(project: &Project, name: &str, args: &Value) -> Result<Value> {
+fn launch_options(
+    project: &Project,
+    args: &Value,
+    session: Option<&str>,
+) -> Result<(Project, Value)> {
+    let mut args = args.clone();
+    let fields = args.as_object_mut().context("expected launch arguments")?;
+    let ttl = fields
+        .remove("ttl")
+        .map(|v| {
+            v.as_u64()
+                .context("ttl must be a positive integer in seconds")
+        })
+        .transpose()?;
+    let stop_with_session = fields
+        .remove("stop_with_session")
+        .map(|v| v.as_bool().context("stop_with_session must be a boolean"))
+        .transpose()?
+        .unwrap_or(false);
+    let session = if stop_with_session {
+        Some(session.context("missing agent session")?.to_owned())
+    } else {
+        None
+    };
+    let mut project = project.clone();
+    project.lifetime = Lifetime::new(ttl, session)?;
+    Ok((project, args))
+}
+
+fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> Result<Value> {
     let param = |k: &str| {
         args[k]
             .as_str()
@@ -170,17 +204,18 @@ fn call(project: &Project, name: &str, args: &Value) -> Result<Value> {
         }
         "run_task" => {
             let name = param("name")?;
-            let mut fields = args.clone();
+            let (project, mut fields) = launch_options(project, args, session)?;
             fields
                 .as_object_mut()
                 .context("expected task arguments")?
                 .remove("name");
             let params: Parameters = serde_json::from_value(fields)?;
-            let launch = Catalog::load(project)?.run(project, name, &params, agent)?;
+            let launch = Catalog::load(&project)?.run(&project, name, &params, agent)?;
             json!({"task":launch.task,"runs":launch.runs.iter().map(brief).collect::<Vec<_>>()})
         }
         "run" => {
-            let p: Launch = serde_json::from_value(args.clone())?;
+            let (project, args) = launch_options(project, args, session)?;
+            let p: Launch = serde_json::from_value(args)?;
             let cwd = project
                 .root
                 .join(p.cwd.unwrap_or_default())
@@ -238,12 +273,15 @@ fn call(project: &Project, name: &str, args: &Value) -> Result<Value> {
         }
         "restart" => brief(&project.restart(param("target")?, agent)?),
         "plan" => json!(services::plan(project, param("service")?)?),
-        "up" => json!(
-            services::up(project, param("service")?, agent)?
-                .iter()
-                .map(brief)
-                .collect::<Vec<_>>()
-        ),
+        "up" => {
+            let (project, _) = launch_options(project, args, session)?;
+            json!(
+                services::up(&project, param("service")?, agent)?
+                    .iter()
+                    .map(brief)
+                    .collect::<Vec<_>>()
+            )
+        }
         "down" => json!(
             services::down(project, param("service")?, agent)?
                 .iter()
@@ -256,9 +294,27 @@ fn call(project: &Project, name: &str, args: &Value) -> Result<Value> {
 fn error(id: &Value, code: i32, msg: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}})
 }
+fn launch_session(
+    session: &mut Option<Session>,
+    project: &Project,
+    tool: &str,
+    args: &Value,
+) -> Result<Option<String>> {
+    if !matches!(tool, "run" | "run_task" | "up")
+        || args["stop_with_session"].as_bool() != Some(true)
+    {
+        return Ok(None);
+    }
+    if session.is_none() {
+        *session = Some(Session::create(project)?);
+    }
+    Ok(session.as_ref().map(|s| s.id().to_owned()))
+}
+
 pub fn serve(mut project: Project) -> Result<()> {
     let mut workers: Vec<(bool, std::thread::JoinHandle<Result<()>>)> = Vec::new();
     let mut initialized = false;
+    let mut session = None;
     for line in io::stdin().lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -311,11 +367,15 @@ pub fn serve(mut project: Project) -> Result<()> {
                                             json!({"isError":true,"content":[{"type":"text","text":"Too many concurrent requests; retry shortly"}]}),
                                         )
                                     } else {
+                                        let launch_session =
+                                            launch_session(&mut session, &project, name, &args);
                                         let project = project.clone();
                                         let name = name.to_owned();
                                         let id = id.clone();
                                         let worker = std::thread::spawn(move || {
-                                            let value = call(&project, &name, &args);
+                                            let value = launch_session.and_then(|session| {
+                                                call(&project, &name, &args, session.as_deref())
+                                            });
                                             let failed = value.is_err();
                                             let text = match value {
                                                 Ok(v) => v.to_string(),
@@ -344,6 +404,7 @@ pub fn serve(mut project: Project) -> Result<()> {
         };
         respond(&response)?;
     }
+    drop(session);
     for (_, worker) in workers {
         worker
             .join()

@@ -75,6 +75,15 @@ fn claims(project: &Project) -> Result<Claims> {
         Err(err) => Err(err.into()),
     }
 }
+pub(crate) fn claimed_by_other_group(
+    project: &Project,
+    id: &str,
+    owner: Option<&str>,
+) -> Result<bool> {
+    Ok(claims(project)?.iter().any(|(name, claims)| {
+        Some(name.as_str()) != owner && claims.iter().any(|claim| claim.id == id)
+    }))
+}
 pub fn restart_policy(project: &Project, run: &Run) -> Result<Option<Shutdown>> {
     if !run.manifest_service && run.shutdown.is_some() {
         return Ok(None);
@@ -187,6 +196,8 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
     }
     let mut groups = claims(project)?;
     let mut result = Vec::new();
+    let mut launch = project.clone();
+    launch.lifetime.set_group(name);
     for key in order {
         let service = &manifest.services[&key];
         if service.argv.is_empty() {
@@ -194,7 +205,7 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
         }
         let dir = project.root.join(&service.cwd).canonicalize()?;
         let before = project.named(&key)?.filter(Run::active);
-        let run = project.start_locked(
+        let run = launch.start_locked(
             Some(key),
             service.argv.clone(),
             dir,

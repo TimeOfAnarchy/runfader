@@ -58,6 +58,7 @@ function mcp(t, f) {
     windowsHide: true,
   });
   const pending = new Map();
+  const closed = new Promise((resolve) => proc.once('close', resolve));
   let id = 0;
   const lines = createInterface({ input: proc.stdout });
   lines.on('line', (s) => {
@@ -68,7 +69,7 @@ function mcp(t, f) {
       msg.error ? p.reject(Error(msg.error.message)) : p.resolve(msg.result);
     }
   });
-  proc.on('exit', () => {
+  proc.on('close', () => {
     for (const p of pending.values()) p.reject(Error('MCP server exited'));
     pending.clear();
   });
@@ -87,6 +88,14 @@ function mcp(t, f) {
   }
   return {
     request,
+    close: () => {
+      proc.stdin.end();
+      return closed;
+    },
+    crash: () => {
+      proc.kill('SIGKILL');
+      return closed;
+    },
     init: () =>
       request('initialize', {
         protocolVersion: '2025-11-25',
@@ -100,6 +109,101 @@ function mcp(t, f) {
     },
   };
 }
+
+const idle = [process.execPath, '-e', 'setInterval(()=>{},1000)'];
+const lifetimeEnv = { RUNFADER_STOP_GRACE_MS: '120' };
+
+test('an opted-in agent run expires while MCP is still connected', { timeout: 12000 }, async (t) => {
+  const f = await fixture(t, lifetimeEnv);
+  const { call } = f;
+  const s = mcp(t, f);
+  await s.init();
+  for (const opts of [{ ttl: 0 }, { ttl: 1.5 }, { ttl: -1 }, { stop_with_session: 'true' }]) {
+    const result = await s.request('tools/call', { name: 'run', arguments: { argv: idle, ...opts } });
+    assert.equal(result.isError, true);
+  }
+  assert.deepEqual(await call('ps'), []);
+  await assert.rejects(call('run', '--ttl', '1', '--', ...idle), /requires --agent/);
+  const launch = await s.tool('run', { argv: idle, ttl: 1 });
+  const cli = await call('--agent', 'run', '--ttl', '1', '--', ...idle);
+  for (const run of [launch, cli]) {
+    const done = await call('wait', run.id, '--timeout', '4');
+    assert.equal(done.status, 'stopped');
+    assert.equal(done.stopped_by, 'agent');
+  }
+  await s.request('ping', {});
+});
+
+test('MCP EOF stops only that connection’s opted-in generations before draining waits', { timeout: 18000 }, async (t) => {
+  const f = await fixture(t, lifetimeEnv);
+  const { call } = f;
+  const a = mcp(t, f);
+  const b = mcp(t, f);
+  // Both sessions advertise the same client name.
+  await Promise.all([a.init(), b.init()]);
+  const human = await call('run', '--name', 'human', '--', ...idle);
+  const reused = await a.tool('run', { name: 'human', argv: idle, ttl: 1, stop_with_session: true });
+  assert.equal(human.id, reused.id);
+  const persistent = await a.tool('run', { argv: idle });
+  const owned = await a.tool('run', { argv: idle, stop_with_session: true });
+  const other = await b.tool('run', { argv: idle, stop_with_session: true });
+  const prior = await a.tool('run', { name: 'restarted', argv: idle, stop_with_session: true });
+  const next = await call('restart', prior.id);
+  const waiting = a.tool('wait', { target: persistent.id, timeout: 10 });
+  await a.request('ping', {});
+  const closed = a.close();
+
+  assert.equal((await call('wait', owned.id, '--timeout', '4')).status, 'stopped');
+  for (const run of [human, persistent, other, next]) {
+    assert.equal((await call('ps', run.id)).status, 'running');
+  }
+  await call('stop', persistent.id, '--force');
+  assert.equal((await waiting).status, 'stopped');
+  await closed;
+  await b.close();
+  assert.equal((await call('wait', other.id, '--timeout', '4')).status, 'stopped');
+});
+
+test('MCP crash uses configured shutdown and respects pins and shared groups', { timeout: 18000 }, async (t) => {
+  const f = await fixture(t, lifetimeEnv);
+  const { root, call } = f;
+  const s = mcp(t, f);
+  await s.init();
+  const worker = [
+    process.execPath,
+    '-e',
+    "setInterval(()=>{if(require('node:fs').existsSync('drained'))process.exit(0)},50)",
+  ];
+  const drain = {
+    argv: [process.execPath, '-e', "require('node:fs').writeFileSync('drained','yes')"],
+    force_after_ms: 'never',
+  };
+  await fs.writeFile(path.join(root, 'runfader.json'), JSON.stringify({ services: {
+    db: { argv: idle },
+    api: { argv: worker, shutdown: drain, depends_on: ['db'] },
+    keeper: { depends_on: ['db'] },
+    task: { argv: idle },
+  } }));
+  const [db, api] = await s.tool('up', { service: 'api', stop_with_session: true });
+  const [shared] = await call('up', 'keeper');
+  assert.equal(db.id, shared.id);
+  const { runs: [pinned] } = await s.tool('run_task', { name: 'task', stop_with_session: true });
+  await call('pin', pinned.id);
+  await s.crash();
+
+  const stopped = await call('wait', api.id, '--timeout', '4');
+  assert.equal(stopped.stop_method, 'graceful');
+  assert.equal(stopped.stopped_by, 'agent');
+  assert.equal(await fs.readFile(path.join(root, 'drained'), 'utf8'), 'yes');
+  assert.equal((await call('ps', db.id)).status, 'running');
+  assert.equal((await call('ps', pinned.id)).status, 'running');
+  await call('unpin', pinned.id);
+  await call('down', 'keeper');
+  for (const run of [db, pinned]) {
+    assert.equal((await call('wait', run.id, '--timeout', '4')).status, 'stopped');
+  }
+});
+
 test(
   'recovery after supervisor crash checks process identity and respects pins',
   { skip: process.platform !== 'win32' },
