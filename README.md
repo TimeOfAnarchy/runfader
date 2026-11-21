@@ -1,0 +1,126 @@
+# Runfader
+
+See what your coding agents started. Follow the logs. Take control.
+
+Runfader is a local process console for developers and coding agents. The Rust CLI, stdio MCP server and VS Code sidebar share run IDs and logs for each workspace. A run survives the CLI or chat that launched it. The first packaged target is Windows x64.
+
+## Try it
+
+Install the VSIX through **Extensions → Install from VSIX…** in VS Code. Open a trusted project folder and select **Runfader** in the Activity Bar. **Run a task…** lists workspace tasks, detected provider tasks, named services and a shell command entry. Pick a task to run it under the native supervisor. **Process map** opens the live graph. Select a node to see who launched it, follow its output, restart it or stop it. The sidebar keeps previous generations and their logs.
+
+Shell and process tasks support workspace paths, environment overrides and ordinary text or choice inputs. Compound tasks run their dependencies in sequence or parallel and share one tracked run and log. Task recipes are retained locally for restart, including explicit environment values. Tasks that need an interactive terminal, custom execution or a background readiness matcher as a dependency require their original runner. Problem matchers and terminal presentation options belong to VS Code's native runner.
+
+The VSIX contains the native executable. For standalone CLI use, put the companion `runfader.exe` on your PATH or invoke it by its full path. From a project folder in PowerShell, try:
+
+~~~powershell
+runfader run --name heartbeat -- powershell.exe -NoProfile -Command 'while ($true) { Get-Date; Start-Sleep 2 }'
+runfader ps
+runfader logs heartbeat
+runfader restart heartbeat
+runfader stop heartbeat
+~~~
+
+`run` takes literal executable arguments after `--`. Use an explicit shell when shell syntax is needed. A repeated launch with the same active name, working directory and arguments returns the existing run. The default project is the nearest ancestor containing `runfader.json` or `.git`, otherwise the working directory. Pass `--project PATH` to select an explicit root. Use the same root in all clients.
+
+## Agents
+
+The VS Code extension registers a local MCP server per trusted workspace folder on editors with the MCP provider API. For standalone agents, **Runfader: Copy MCP Configuration** copies a stdio server definition with the installed binary and workspace paths. For clients with another config format, use the same command and arguments:
+
+~~~text
+command = /absolute/path/to/runfader
+args = ["--project", "/absolute/path/to/workspace", "mcp"]
+~~~
+
+**Run a task…**, the CLI and MCP use one native project catalog. Ask an agent to find and run a task by name. It calls `list_tasks` (optional `query`, `limit`, `offset`), then `run_task` with the exact `name`. Each returned run ID works with `ps`, `logs`, `wait`, `stop` and `restart`. The CLI equivalents are `runfader list-tasks` and `runfader run-task "task label"`. Named groups also support `plan`, `up` and `down`, and `run` launches ad hoc commands.
+
+The executable reads services, task aliases and `.vscode/tasks.json` directly, including comments, trailing commas and OS overrides. This works with the editor closed. When a trusted VS Code workspace is open, its extension supplies detected provider tasks and workspace settings over an authenticated local connection. Custom terminal tasks show their availability reason. Tasks with declared text or choice inputs accept an `inputs` object keyed by input ID. A task that refers to the active file can receive an explicit `file` from an agent. The catalog rereads project definitions on each request.
+
+Any local stdio MCP client can use the same launch command. In Claude Code, for example, register the executable from your project with `claude mcp add --transport stdio runfader -- "/path/to/runfader" --project "/path/to/project" mcp`. For Codex, use the same executable as `command` and the project arguments as `args` in the project's `[mcp_servers.runfader]` configuration. The optional skill provides CLI examples. [Claude Code MCP setup](https://code.claude.com/docs/en/mcp)
+
+MCP returns short run records. `ps` lists the newest 20 runs by default. Use `target` for a known name or ID, `detail: true` for the original argv and paths, or `limit` and `offset` to browse history. `active_only` filters before paging. Logs default to the last 2 KiB. Use the run ID and `next_cursor` for new output, cursor zero for the beginning, and `max_bytes` (4 through 65536) to change the byte budget. Wait returns the current state after a bounded timeout. The CLI and editor retain full run metadata and their 64 KiB log pages.
+
+The optional CLI fallback skill ships in `skills/runfader/SKILL.md` in the source tree and VSIX. Install that folder in a client's skills directory if it uses the CLI. MCP works independently of the skill.
+
+Developers can pin a run from its context menu or with `runfader pin NAME`. MCP and agent-mode CLI operations respect pins. Pins coordinate cooperating local clients. During restart the child inherits its original arguments, directory and complete launch environment, including unset variables. Windows encrypts the private snapshot with user-scoped DPAPI. On Unix the snapshot is a mode-0600 file inside private run storage and may contain credentials. Runs created before 0.4 use the restarting caller’s environment once to establish their first snapshot.
+
+## Groups and dependencies
+
+An optional `runfader.json` defines named commands and groups. Choose **Runfader: Edit Services and Dependencies** to open it. The editor and agent edit the same file. For example, in a Node project with an API and worker:
+
+~~~json
+{
+  "services": {
+    "api": { "argv": ["node", "api.js"], "ready_tcp": 3000 },
+    "worker": { "argv": ["node", "worker.js"], "depends_on": ["api"] },
+    "dev": { "depends_on": ["worker"] }
+  }
+}
+~~~
+
+`runfader plan dev` prints dependency order without starting services. `up dev` starts missing commands and reuses matching active runs. A service can set `cwd` relative to the project. The optional TCP check waits up to ten seconds for a listener on loopback. It measures port availability and does not identify the owner of a socket. Without a probe, dependents proceed when the executable has started.
+
+`down dev` stops exclusively owned runs in reverse order. It keeps independently launched runs and services shared with another active group. An explicit restart transfers group ownership to the new generation. If startup fails partway, inspect the recorded runs and use `down` to stop the part that started.
+
+## Process map
+
+The diagram uses the dependency graph from `runfader.json` and current supervisor records. Solid connections lead from a group or service on the left to its dependencies on the right. Group counts include its distinct running processes. Running indicates process liveness. Standalone active runs appear alongside the manifest. History is available in the sidebar.
+
+An agent or developer can add an optional `runfader.map.json` beside the manifest. Each node key is a service or group ID. A task alias routes the exact picker label through the same named service. Dashed links describe a runtime relationship such as a worker calling an API. They have no effect on launch order. The editor reloads both files on save.
+
+~~~json
+{
+  "nodes": {
+    "api": { "label": "API", "task": "dev:api" },
+    "worker": { "description": "Processes background jobs" }
+  },
+  "links": [
+    { "from": "worker", "to": "api", "label": "Fetches job details" }
+  ]
+}
+~~~
+
+## Local runtime
+
+### Stopping a service
+
+**Stop** asks a service to shut down. The panel shows **Stopping…**, elapsed time and live logs. MCP `stop` returns the run ID and current status immediately. Use `wait` on that ID for completion. **Force stop** terminates the process tree, including a pending shutdown command. In MCP use `stop` with `{"target":"RUN_ID","force":true}`. Both actions respect human pins. The CLI waits for completion by default. Use `runfader stop RUN_ID --no-wait` to return immediately, or add `--force` to terminate the tree.
+
+A file watcher can use the default rule. Its supervisor sends Ctrl+C in its private Windows console or SIGTERM to the Unix process group, gives the tree up to three seconds to exit, then terminates any remaining processes. A worker can use the same signal and finish its current job with unlimited time.
+
+~~~json
+{
+  "services": {
+    "watcher": { "argv": ["node", "watch.js"] },
+    "worker": {
+      "argv": ["node", "worker.js"],
+      "shutdown": { "force_after_ms": "never" }
+    }
+  }
+}
+~~~
+
+Set `shutdown.force_after_ms` to a nonnegative integer for a service-specific deadline. Zero requests an immediate force stop. The default comes from `RUNFADER_STOP_GRACE_MS` (0–30000 ms, normally 3000). With `"never"`, elapsed time is informational and force remains available.
+
+If a service has its own shutdown command, set `shutdown.argv`, for example `["node", "scripts/request-drain.js"]`. Runfader invokes the executable once with literal arguments, the service directory and its saved launch environment. The command receives `RUNFADER_RUN_ID` and `RUNFADER_PID` for targeting the instance. Its output joins the run log. A launch failure or nonzero exit is visible in run details. The policy still controls escalation. Write the command to request shutdown and exit. Completion requires the managed tree, including the command, to exit.
+
+Each generation keeps its launch-time rule. Restart waits for the old tree to finish, then snapshots the matching manifest service's current rule for the next generation. Group shutdown waits for dependents before stopping their dependencies. Other runs and force controls stay available during the wait. Older live supervisors retain their original behavior and gain force control on their next launch. Run details record `stop_method` as `graceful`, `forced` or `recovered`. A normal foreground exit also ends its managed children. Programs run with non-interactive stdin.
+
+After a supervisor crash, `stop`, `restart` and a new named launch check the recorded child before releasing ownership. Windows checks PID and process creation time. Linux also checks the process group. A legacy record with a live, unverifiable PID remains protected. Pins continue to apply.
+
+Per-workspace records and raw stdout/stderr live under the user's local application data. `RUNFADER_STATE_DIR` overrides the parent folder. Logs retain the current segment and its predecessor. Each defaults to 4 MiB. Set `RUNFADER_LOG_SEGMENT_BYTES` before launch to choose a segment size from 4 KiB to 64 MiB. `runfader logs` preserves ANSI, `--plain` strips terminal commands, and MCP returns plain text. Cursors count raw bytes across rotation. When requested bytes have expired, the response supplies `truncated_before` and resumes at the oldest available byte. In VS Code choose **Open Color Log** on a run for a read-only color viewer.
+
+On launch, at most once per minute, Runfader keeps the newest 100 eligible completed runs created by 0.4 or later. Set `RUNFADER_HISTORY_LIMIT` to change the count. To preview cleanup including older history, run `runfader prune --keep 100`. Add `--apply` to remove the listed run directories. Active, lost, pinned and group-owned records are protected. Named lookup uses a per-workspace index and can discover records from earlier versions.
+
+## Build and verify on Windows x64
+
+With stable Rust (MSVC target), Visual Studio C++ build tools and Node.js 22 available:
+
+~~~powershell
+cargo build --release --locked
+cargo clippy --all-targets --locked -- -D warnings
+node --test tests/workflow.test.cjs tests/runtime.test.cjs
+./scripts/package.ps1
+./scripts/test-extension.ps1
+~~~
+
+The packaging script writes the executable and VSIX to `dist/`. It uses npm to obtain the pinned packaging tool and does not publish or install the extension.

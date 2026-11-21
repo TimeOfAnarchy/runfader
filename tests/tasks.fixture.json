@@ -1,0 +1,70 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "prepare",
+      "type": "process",
+      "command": "powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-Command",
+        "Write-Output $env:RUNFADER_PROBE; Write-Output (Get-Location).Path"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}/dir with spaces",
+        "env": {
+          "RUNFADER_PROBE": "fixture value"
+        }
+      }
+    },
+    {
+      "label": "left",
+      "dependsOn": [
+        "prepare"
+      ]
+    },
+    {
+      "label": "right",
+      "dependsOn": [
+        "prepare"
+      ]
+    },
+    {
+      "label": "compound",
+      "dependsOn": [
+        "left",
+        "right"
+      ]
+    },
+    {
+      "label": "bad",
+      "type": "process",
+      "command": "powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-Command",
+        "exit 4"
+      ]
+    },
+    {
+      "label": "failure",
+      "dependsOrder": "sequence",
+      "dependsOn": [
+        "bad",
+        "prepare"
+      ]
+    },
+    {
+      "label": "shell-args",
+      "type": "shell",
+      "command": "Write-Output",
+      "args": ["a b & c's $literal"],
+      "options": {"shell": {"executable": "powershell.exe"}}
+    },
+    {
+      "label": "dev:service",
+      "type": "shell",
+      "command": "echo SHOULD_NOT_RUN"
+    }
+  ]
+}

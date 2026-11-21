@@ -1,0 +1,236 @@
+{
+  "name": "runfader",
+  "displayName": "Runfader — Agent Task Console",
+  "description": "See and control the local processes started by developers and coding agents.",
+  "version": "0.5.0",
+  "icon": "media/runfader.png",
+  "publisher": "timeofanarchy",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "onView:runfader.runs",
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "jsonValidation": [
+      {
+        "fileMatch": "runfader.map.json",
+        "url": "./map.schema.json"
+      }
+    ],
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "runfader.local",
+        "label": "Runfader"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "runfader",
+          "title": "Runfader",
+          "icon": "media/faders.svg"
+        }
+      ]
+    },
+    "views": {
+      "runfader": [
+        {
+          "id": "runfader.runs",
+          "name": "Project runs",
+          "visibility": "visible"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "runfader.runs",
+        "contents": "No managed runs in this workspace.\n[Run a command](command:runfader.run)\n[Copy agent configuration](command:runfader.mcp)"
+      }
+    ],
+    "commands": [
+      {
+        "command": "runfader.logsColor",
+        "title": "Open Color Log",
+        "category": "Runfader"
+      },
+      {
+        "command": "runfader.pickTask",
+        "title": "Run a Task…",
+        "category": "Runfader",
+        "icon": "$(play)"
+      },
+      {
+        "command": "runfader.map",
+        "title": "Open Process Map",
+        "category": "Runfader",
+        "icon": "$(type-hierarchy)"
+      },
+      {
+        "command": "runfader.configure",
+        "title": "Edit Services and Dependencies",
+        "category": "Runfader",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "runfader.run",
+        "title": "Run Command",
+        "category": "Runfader",
+        "icon": "$(play)"
+      },
+      {
+        "command": "runfader.up",
+        "title": "Start Service or Group",
+        "category": "Runfader",
+        "icon": "$(layers)"
+      },
+      {
+        "command": "runfader.down",
+        "title": "Stop Group",
+        "category": "Runfader",
+        "icon": "$(stop-circle)"
+      },
+      {
+        "command": "runfader.refresh",
+        "title": "Refresh",
+        "category": "Runfader",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "runfader.logs",
+        "title": "Open Run Log",
+        "category": "Runfader",
+        "icon": "$(output)"
+      },
+      {
+        "command": "runfader.stop",
+        "title": "Stop Run",
+        "category": "Runfader",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "runfader.forceStop",
+        "title": "Force Stop Run",
+        "category": "Runfader",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "runfader.restart",
+        "title": "Restart Run",
+        "category": "Runfader",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "runfader.pin",
+        "title": "Pin for Human Control",
+        "category": "Runfader",
+        "icon": "$(pin)"
+      },
+      {
+        "command": "runfader.unpin",
+        "title": "Allow Agent Control",
+        "category": "Runfader",
+        "icon": "$(pinned)"
+      },
+      {
+        "command": "runfader.mcp",
+        "title": "Copy MCP Configuration",
+        "category": "Runfader",
+        "icon": "$(copy)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "runfader.configure",
+          "when": "view == runfader.runs",
+          "group": "actions@3"
+        },
+        {
+          "command": "runfader.pickTask",
+          "when": "view == runfader.runs",
+          "group": "navigation@0"
+        },
+        {
+          "command": "runfader.map",
+          "when": "view == runfader.runs",
+          "group": "navigation@1"
+        },
+        {
+          "command": "runfader.up",
+          "when": "view == runfader.runs",
+          "group": "actions@1"
+        },
+        {
+          "command": "runfader.down",
+          "when": "view == runfader.runs",
+          "group": "actions@2"
+        },
+        {
+          "command": "runfader.refresh",
+          "when": "view == runfader.runs",
+          "group": "navigation@3"
+        },
+        {
+          "command": "runfader.mcp",
+          "when": "view == runfader.runs",
+          "group": "actions@4"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "runfader.logsColor",
+          "when": "view == runfader.runs && viewItem =~ /^run/",
+          "group": "logs@1"
+        },
+        {
+          "command": "runfader.logs",
+          "when": "view == runfader.runs && viewItem =~ /^run/",
+          "group": "inline@1"
+        },
+        {
+          "command": "runfader.stop",
+          "when": "view == runfader.runs && viewItem =~ /^run-live/",
+          "group": "inline@2"
+        },
+        {
+          "command": "runfader.forceStop",
+          "when": "view == runfader.runs && viewItem =~ /^run-(live|stopping)-force/",
+          "group": "control@2"
+        },
+        {
+          "command": "runfader.restart",
+          "when": "view == runfader.runs && viewItem =~ /^run/",
+          "group": "control@3"
+        },
+        {
+          "command": "runfader.pin",
+          "when": "view == runfader.runs && viewItem =~ /-free$/",
+          "group": "control@4"
+        },
+        {
+          "command": "runfader.unpin",
+          "when": "view == runfader.runs && viewItem =~ /-pinned$/",
+          "group": "control@4"
+        }
+      ]
+    }
+  }
+}

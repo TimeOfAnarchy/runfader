@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="@@LANG@@">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src @@CSP@@; img-src @@CSP@@; script-src 'nonce-@@NONCE@@';"
+    />
+    <link rel="stylesheet" href="@@dashboard.css@@" />
+    <title>Runfader</title>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="brand">
+          <img src="@@faders.svg@@" width="24" height="24" alt="" /><strong
+            >Runfader</strong
+          ><span>/</span><span id="project"></span>
+        </div>
+        <button id="pick" class="primary">
+          <span aria-hidden="true">▷</span> <span data-i="pick"></span>
+        </button>
+      </header>
+      <section class="heading">
+        <div>
+          <h1 data-i="map"></h1>
+          <div id="summary" aria-live="polite"></div>
+        </div>
+        <label class="switch"
+          ><input id="runtime" type="checkbox" checked /><span
+            data-i="runtime"
+          ></span
+        ></label>
+      </section>
+      <p id="warning" role="alert" hidden></p>
+      <section class="board" aria-labelledby="map-caption">
+        <div class="caption">
+          <strong id="map-caption" data-i="topology"></strong>
+          <div class="legend">
+            <span><i></i><b data-i="launch"></b></span
+            ><span id="runtime-key"><i></i><b data-i="runtime"></b></span>
+          </div>
+        </div>
+        <div class="viewport" tabindex="0">
+          <div id="canvas">
+            <svg id="wires" aria-hidden="true"></svg>
+            <div id="cards"></div>
+          </div>
+          <div id="empty" hidden>
+            <strong data-i="empty"></strong>
+            <p data-i="emptyHelp"></p>
+          </div>
+        </div>
+      </section>
+      <section id="inspect" aria-label="Selected node" hidden>
+        <div class="detail-head">
+          <div>
+            <p id="kind"></p>
+            <h2 id="label"></h2>
+          </div>
+          <div id="actions"></div>
+        </div>
+        <p id="description"></p>
+        <dl id="facts"></dl>
+        <div id="relations"></div>
+      </section>
+    </main>
+    <script nonce="@@NONCE@@" src="@@dashboard.js@@"></script>
+  </body>
+</html>

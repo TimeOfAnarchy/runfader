@@ -1,0 +1,627 @@
+const vscode = require('vscode');
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+const { parameters } = require('./task-catalog');
+const { provide } = require('./catalog-provider');
+const { runLabel, live: isLive } = require('./project-map');
+const { colorLog } = require('./color-log');
+const { dashboards } = require('./dashboard');
+const ru = vscode.env.language.startsWith('ru');
+const ui = (en, translated) => (ru ? translated : en);
+const pickTitle = ui('Run a task…', 'Запустить задачу…');
+const mapTitle = ui('Process map', 'Карта процессов');
+
+function activate(context) {
+  const binary = context.asAbsolutePath(
+    path.join(
+      'bin',
+      process.platform === 'win32' ? 'runfader.exe' : 'runfader',
+    ),
+  );
+  const changed = new vscode.EventEmitter();
+  const watched = new Map();
+  const cache = new Map();
+  const channel = vscode.window.createOutputChannel('Runfader');
+  const colors = colorLog();
+  const workspaces = () =>
+    (vscode.workspace.workspaceFolders || []).filter(
+      (folder) => folder.uri.scheme === 'file',
+    );
+  let refreshTimer;
+  let loadSequence = 0;
+  let logSession;
+  let closed = false;
+
+  const mcpProvider = {
+    onDidChangeMcpServerDefinitions:
+      vscode.workspace.onDidChangeWorkspaceFolders,
+    provideMcpServerDefinitions() {
+      return workspaces().map((folder) => {
+        const server = new vscode.McpStdioServerDefinition(
+          'Runfader · ' + folder.name,
+          binary,
+          ['--project', folder.uri.fsPath, 'mcp'],
+          {},
+          context.extension.packageJSON.version,
+        );
+        server.cwd = folder.uri;
+        return server;
+      });
+    },
+  };
+  if (vscode.lm?.registerMcpServerDefinitionProvider) {
+    context.subscriptions.push(
+      vscode.lm.registerMcpServerDefinitionProvider(
+        'runfader.local',
+        mcpProvider,
+      ),
+    );
+  }
+
+  function cliInput(folder, args, input) {
+    return new Promise((resolve, reject) => {
+      const child = execFile(
+        binary,
+        ['--json', '--project', folder.uri.fsPath, ...args],
+        {
+          cwd: folder.uri.fsPath,
+          windowsHide: true,
+          encoding: 'utf8',
+          maxBuffer: 16 * 1024 * 1024,
+        },
+        (err, stdout, stderr) => {
+          if (err) {
+            err.stderr = stderr;
+            reject(err);
+            return;
+          }
+          try {
+            resolve(JSON.parse(stdout));
+          } catch (e) {
+            reject(e);
+          }
+        },
+      );
+      child.stdin.on('error', (e) => {
+        if (e.code !== 'EPIPE') reject(e);
+      });
+      child.stdin.end(input);
+    });
+  }
+  const cli = (folder, ...args) => cliInput(folder, args);
+  const sources = new Map();
+  async function registerSources() {
+    const folders = workspaces();
+    for (const [id, source] of sources)
+      if (!folders.some((f) => f.uri.toString() === id)) {
+        sources.delete(id);
+        source.then(
+          (s) => s.dispose(),
+          () => {},
+        );
+      }
+    for (const folder of folders) {
+      const id = folder.uri.toString();
+      if (sources.has(id)) continue;
+      const source = cli(folder, 'location').then((storage) =>
+        provide(folder, storage),
+      );
+      sources.set(id, source);
+      source.catch(() => {
+        if (sources.get(id) === source) sources.delete(id);
+      });
+    }
+    await Promise.all(sources.values());
+  }
+
+  function schedule() {
+    if (!closed && !refreshTimer) {
+      refreshTimer = setTimeout(() => {
+        refreshTimer = undefined;
+        refresh().catch(reportError);
+      }, 120);
+    }
+  }
+
+  function reportError(error) {
+    if (error instanceof vscode.CancellationError) return;
+    vscode.window.showErrorMessage(
+      String(error.stderr || error.message || error).trim(),
+    );
+  }
+
+  async function refresh() {
+    const seq = ++loadSequence;
+    const folders = workspaces();
+    for (const [id, watcher] of watched) {
+      if (!folders.some((f) => f.uri.toString() === id)) {
+        watcher.close();
+        watched.delete(id);
+      }
+    }
+    const snapshots = await Promise.all(
+      folders.map(async (folder) => {
+        const id = folder.uri.toString();
+        if (!watched.has(id)) {
+          const location = await cli(folder, 'location');
+          if (!closed && seq === loadSequence && !watched.has(id)) {
+            const watcher = fs.watch(
+              location,
+              { recursive: true },
+              (_, filename) => {
+                const file = String(filename || '');
+                const base = path.basename(file);
+                if (
+                  !file ||
+                  ['state.json', 'stop.json', 'force.json', 'pinned', 'groups.json'].includes(base)
+                )
+                  schedule();
+                if (
+                  logSession?.folder.uri.toString() === id &&
+                  (!file ||
+                    (['output.log', 'state.json'].includes(base) &&
+                      path.basename(path.dirname(file)) === logSession.id))
+                ) {
+                  queueLog(logSession);
+                }
+              },
+            );
+            watcher.on('error', (error) => {
+              watcher.close();
+              watched.delete(id);
+              reportError(error);
+            });
+            watched.set(id, watcher);
+          }
+        }
+        return [id, await cli(folder, 'ps')];
+      }),
+    );
+    if (closed || seq !== loadSequence) return;
+    cache.clear();
+    for (const [id, runs] of snapshots) cache.set(id, runs);
+    changed.fire();
+    board.updateAll();
+    if (logSession?.followName) {
+      const latest = cache
+        .get(logSession.folder.uri.toString())
+        ?.find((run) => run.name === logSession.followName);
+      if (latest && latest.id !== logSession.id) {
+        await showLog(
+          { folder: logSession.folder, run: latest },
+          true,
+          logSession.color,
+        );
+      }
+    }
+  }
+
+  function folderItems(folder) {
+    const runs = cache.get(folder.uri.toString()) || [];
+    const live = runs.filter((r) => isLive(r.status));
+    const ended = runs.filter((r) => !isLive(r.status));
+    const groups = [
+      ['Active', live],
+      ['History', ended],
+    ]
+      .filter(([, items]) => items.length)
+      .map(([label, items]) => ({ kind: 'group', folder, label, items }));
+    return [
+      {
+        kind: 'shortcut',
+        folder,
+        label: pickTitle,
+        command: 'pickTask',
+        icon: 'play',
+      },
+      {
+        kind: 'shortcut',
+        folder,
+        label: mapTitle,
+        command: 'map',
+        icon: 'type-hierarchy',
+      },
+      ...groups,
+    ];
+  }
+  const provider = {
+    onDidChangeTreeData: changed.event,
+    getChildren(item) {
+      if (!item) {
+        const folders = workspaces();
+        return folders.length === 1
+          ? folderItems(folders[0])
+          : folders.map((folder) => ({ kind: 'folder', folder }));
+      }
+      if (item.kind === 'folder') return folderItems(item.folder);
+      if (item.kind === 'group')
+        return item.items.map((run) => ({
+          kind: 'run',
+          folder: item.folder,
+          run,
+        }));
+      return [];
+    },
+    getTreeItem(item) {
+      const { Expanded, Collapsed, None } = vscode.TreeItemCollapsibleState;
+      if (item.kind === 'shortcut') {
+        const row = new vscode.TreeItem(item.label, None);
+        row.iconPath = new vscode.ThemeIcon(item.icon);
+        row.command = {
+          command: 'runfader.' + item.command,
+          title: item.label,
+          arguments: [item.folder],
+        };
+        return row;
+      }
+      if (item.kind === 'folder') {
+        const row = new vscode.TreeItem(item.folder.name, Expanded);
+        row.id = item.folder.uri.toString();
+        row.iconPath = new vscode.ThemeIcon('root-folder');
+        return row;
+      }
+      if (item.kind === 'group') {
+        const row = new vscode.TreeItem(
+          item.label,
+          item.label === 'Active' ? Expanded : Collapsed,
+        );
+        row.id = item.folder.uri.toString() + '#' + item.label;
+        row.description = String(item.items.length);
+        return row;
+      }
+      const r = item.run;
+      const row = new vscode.TreeItem(runLabel(r), None);
+      row.id = item.folder.uri.toString() + '#' + r.id;
+      row.description = [
+        r.status === 'stopping' ? ui('Stopping…', 'Завершается…') : r.status,
+        r.exit_code == null ? '' : 'exit ' + r.exit_code,
+        r.client || r.actor,
+        r.pinned ? 'pinned' : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      row.tooltip = [
+        r.argv.join(' '),
+        r.cwd,
+        r.id,
+        new Date(r.created_ms).toLocaleString(),
+        r.error,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const live = isLive(r.status);
+      const icon =
+        {
+          running: 'pulse',
+          starting: 'loading',
+          stopping: 'watch',
+          exited: 'pass',
+          failed: 'error',
+          stopped: 'debug-stop',
+          lost: 'warning',
+        }[r.status] || 'circle-outline';
+      const color = {
+        running: 'testing.iconPassed',
+        failed: 'testing.iconFailed',
+        lost: 'list.warningForeground',
+        stopping: 'list.warningForeground',
+      }[r.status];
+      row.iconPath = new vscode.ThemeIcon(
+        icon,
+        color && new vscode.ThemeColor(color),
+      );
+      row.contextValue =
+        'run-' +
+        (r.status === 'stopping' ? 'stopping' : live ? 'live' : 'finished') +
+        (live && r.shutdown ? '-force' : '') +
+        '-' +
+        (r.pinned ? 'pinned' : 'free');
+      row.command = {
+        command: 'runfader.logs',
+        title: 'Open Run Log',
+        arguments: [item],
+      };
+      return row;
+    },
+  };
+
+  const view = vscode.window.createTreeView('runfader.runs', {
+    treeDataProvider: provider,
+    showCollapseAll: true,
+  });
+  async function pickFolder() {
+    const folders = workspaces();
+    if (!folders.length)
+      throw Error('Open a local workspace folder to use Runfader.');
+    return folders.length === 1
+      ? folders[0]
+      : vscode.window.showWorkspaceFolderPick();
+  }
+  function queueLog(session) {
+    session.dirty = true;
+    if (session.timer || session.reading || closed) return;
+    session.timer = setTimeout(() => {
+      session.timer = undefined;
+      loadLog(session).catch(reportError);
+    }, 100);
+  }
+  async function loadLog(session) {
+    if (session !== logSession || closed || session.reading) return;
+    session.reading = true;
+    session.dirty = false;
+    try {
+      const page = await cli(
+        session.folder,
+        'logs',
+        session.id,
+        ...(session.color ? [] : ['--plain']),
+        ...(session.cursor == null ? [] : ['--cursor', String(session.cursor)]),
+      );
+      if (session !== logSession || closed) return;
+      session.cursor = page.next_cursor;
+      const sink = session.color ? colors : channel;
+      if (page.truncated_before != null)
+        sink.append('\n[Runfader · earlier output expired]\n');
+      if (page.text) sink.append(page.text);
+      if (page.more && page.next_cursor > page.cursor) session.dirty = true;
+    } finally {
+      session.reading = false;
+      if (session === logSession && session.dirty) queueLog(session);
+    }
+  }
+  function showLog(item, continuing = false, color = false) {
+    if (!item?.run) return;
+    clearTimeout(logSession?.timer);
+    logSession?.unwatch?.();
+    const latest =
+      item.run.name &&
+      cache
+        .get(item.folder.uri.toString())
+        ?.find((run) => run.name === item.run.name);
+    const session = {
+      folder: item.folder,
+      id: item.run.id,
+      color,
+      followName: latest?.id === item.run.id ? item.run.name : undefined,
+    };
+    logSession = session;
+    // Windows may coalesce write notifications while a service holds its log
+    // open. Stat only the selected log; start a reader only if its size changes.
+    if (isLive(item.run.status)) {
+      const onSize = (current, previous) => {
+        if (
+          current.size !== previous.size ||
+          current.mtimeMs !== previous.mtimeMs ||
+          current.ino !== previous.ino
+        )
+          queueLog(session);
+      };
+      fs.watchFile(
+        item.run.log_path,
+        { interval: 650, persistent: false },
+        onSize,
+      );
+      session.unwatch = () => fs.unwatchFile(item.run.log_path, onSize);
+    }
+    const header = [runLabel(item.run), item.run.id, item.run.actor].join(
+      '  ·  ',
+    );
+    if (color) {
+      if (continuing) colors.append('\n' + header + '\n');
+      else colors.reset(header);
+    } else {
+      if (continuing) channel.appendLine('');
+      else channel.clear();
+      channel.appendLine(header);
+      channel.show(true);
+    }
+    return loadLog(session);
+  }
+  const register = (name, handler) =>
+    context.subscriptions.push(
+      vscode.commands.registerCommand('runfader.' + name, async (...args) => {
+        try {
+          return await handler(...args);
+        } catch (error) {
+          reportError(error);
+        }
+      }),
+    );
+  register('refresh', refresh);
+
+  async function listTasks(folder) {
+    const page = await cli(folder, 'list-tasks');
+    if (page.warning) vscode.window.showWarningMessage(page.warning);
+    return page.tasks;
+  }
+  async function launchTask(folder, entry) {
+    const params = await parameters(entry);
+    const { service, runs } = await cliInput(
+      folder,
+      ['run-task', '--params-stdin', '--', entry.name],
+      JSON.stringify(params),
+    );
+    await refresh();
+    const own = service ? runs.find((r) => r.name === service) : runs[0];
+    if (own) await showLog({ folder, run: own });
+    else board.show(folder);
+    return service ? runs : own;
+  }
+  async function choose(folder) {
+    folder = folder || (await pickFolder());
+    if (!folder) return;
+    const tasks = await listTasks(folder);
+    const items = [];
+    for (const entry of tasks) {
+      items.push({
+        label: entry.name,
+        description: entry.service
+          ? 'Runfader · ' + entry.service
+          : entry.source,
+        detail: entry.unavailable,
+        entry,
+      });
+    }
+    items.push(
+      {
+        label: ui('Command', 'Команда'),
+        kind: vscode.QuickPickItemKind.Separator,
+      },
+      { label: ui('Enter a shell command…', 'Ввести команду…'), manual: true },
+    );
+    const item = await vscode.window.showQuickPick(items, {
+      title: pickTitle + ' · ' + folder.name,
+      matchOnDescription: true,
+    });
+    if (item?.manual)
+      return vscode.commands.executeCommand('runfader.run', folder);
+    if (item) return launchTask(folder, item.entry);
+  }
+  const board = dashboards(context, {
+    cli,
+    runs: (f) => cache.get(f.uri.toString()) || [],
+    choose,
+    log: showLog,
+    refresh,
+    report: reportError,
+  });
+  register('pickTask', choose);
+  register('map', async (folder) => {
+    folder = folder || (await pickFolder());
+    if (folder) return board.show(folder);
+  });
+  const configWatcher = vscode.workspace.createFileSystemWatcher(
+    '**/{runfader.json,runfader.map.json}',
+  );
+  context.subscriptions.push(
+    configWatcher,
+    configWatcher.onDidChange(schedule),
+    configWatcher.onDidCreate(schedule),
+    configWatcher.onDidDelete(schedule),
+  );
+  register('logs', showLog);
+  register('logsColor', (item) => showLog(item, false, true));
+  register('configure', async () => {
+    const folder = await pickFolder();
+    if (!folder) return;
+    const uri = vscode.Uri.joinPath(folder.uri, 'runfader.json');
+    try {
+      await fs.promises.writeFile(uri.fsPath, '{\n  "services": {}\n}\n', {
+        flag: 'wx',
+      });
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+    await vscode.window.showTextDocument(uri);
+  });
+  register('run', async (folder) => {
+    folder = folder || (await pickFolder());
+    if (!folder) return;
+    const text = await vscode.window.showInputBox({
+      title: 'Run a command in ' + folder.name,
+      prompt: 'Enter a shell command',
+      ignoreFocusOut: true,
+    });
+    if (!text?.trim()) return;
+    const shell =
+      process.platform === 'win32'
+        ? [
+            'powershell.exe',
+            '-NoLogo',
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+          ]
+        : ['/bin/sh', '-c'];
+    const run = await cli(folder, 'run', '--', ...shell, text);
+    await refresh();
+    await showLog({ folder, run });
+  });
+  for (const command of ['stop', 'forceStop', 'restart', 'pin', 'unpin']) {
+    register(command, async (item) => {
+      if (!item?.run) return;
+      const run = command === 'stop' || command === 'forceStop'
+        ? await cli(item.folder, 'stop', item.run.id, '--no-wait', ...(command === 'forceStop' ? ['--force'] : []))
+        : await cli(item.folder, command, item.run.id);
+      await refresh();
+      if (command === 'restart' && logSession?.id === item.run.id)
+        await showLog({ folder: item.folder, run });
+    });
+  }
+  for (const verb of ['up', 'down']) {
+    register(verb, async () => {
+      const folder = await pickFolder();
+      if (!folder) return;
+      const names =
+        verb === 'up'
+          ? Object.keys(
+              JSON.parse(
+                await fs.promises.readFile(
+                  path.join(folder.uri.fsPath, 'runfader.json'),
+                  'utf8',
+                ),
+              ).services,
+            )
+          : await cli(folder, 'groups');
+      if (!names.length) {
+        vscode.window.showInformationMessage('No groups available.');
+        return;
+      }
+      const name = await vscode.window.showQuickPick(names, {
+        title: (verb === 'up' ? 'Start' : 'Stop') + ' service or group',
+      });
+      if (name) {
+        await cli(folder, verb, name);
+        await refresh();
+      }
+    });
+  }
+  register('mcp', async () => {
+    const folder = await pickFolder();
+    if (!folder) return;
+    await vscode.env.clipboard.writeText(
+      JSON.stringify(
+        {
+          mcpServers: {
+            runfader: {
+              command: binary,
+              args: ['--project', folder.uri.fsPath, 'mcp'],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    vscode.window.showInformationMessage('Runfader MCP configuration copied.');
+  });
+  context.subscriptions.push(
+    view,
+    changed,
+    channel,
+    colors,
+    vscode.workspace.onDidChangeWorkspaceFolders(schedule),
+    vscode.workspace.onDidChangeWorkspaceFolders(() =>
+      registerSources().catch(reportError),
+    ),
+    {
+      dispose() {
+        closed = true;
+        for (const source of sources.values())
+          source.then(
+            (s) => s.dispose(),
+            () => {},
+          );
+        clearTimeout(refreshTimer);
+        clearTimeout(logSession?.timer);
+        logSession?.unwatch?.();
+        for (const watcher of watched.values()) watcher.close();
+      },
+    },
+  );
+  const ready = Promise.all([refresh(), registerSources()]);
+  ready.catch(reportError);
+  return { ready, provider, refresh, mcpProvider, launchTask, listTasks };
+}
+module.exports = { activate };

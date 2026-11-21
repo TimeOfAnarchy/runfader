@@ -1,0 +1,6 @@
+/target/
+/dist/
+/extension/bin/
+/extension/node_modules/
+/extension/README.md
+/extension/skills/

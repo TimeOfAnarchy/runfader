@@ -1,0 +1,334 @@
+use crate::{
+    catalog::{Catalog, Parameters},
+    services,
+    store::{Actor, Project, Run},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+
+fn tools() -> Vec<Value> {
+    let string = json!({"type":"string","minLength":1});
+    let target = json!({"target":string});
+    let mut specs = Vec::new();
+    let mut add = |name: &str, description: &str, properties: Value, required: &[&str]| {
+        specs.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}));
+    };
+    add(
+        "list_tasks",
+        "Discover shared tasks by name. Returns exact names, declared inputs and availability. Use query to narrow the list, then run_task to launch.",
+        json!({"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0}}),
+        &[],
+    );
+    add(
+        "run_task",
+        "Launch a task from list_tasks by its exact name. Reuses matching active services. Returns run IDs for logs and wait.",
+        json!({"name":string,"inputs":{"type":"object","additionalProperties":{"type":"string"}},"file":string}),
+        &["name"],
+    );
+    add(
+        "run",
+        "Launch a background executable with literal arguments. An active matching name is reused.",
+        json!({"name":string,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string}),
+        &["argv"],
+    );
+    add(
+        "ps",
+        "Find a run by name or ID, or list recent runs newest first (20 per page by default). Set detail for full command and paths.",
+        json!({"target":string,"detail":{"type":"boolean"},"active_only":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0}}),
+        &[],
+    );
+    add(
+        "logs",
+        "Read plain output, tailing 2048 raw bytes by default. Continue with next_cursor even on an empty page. truncated_before marks expired bytes after rotation.",
+        json!({"target":string,"cursor":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":4,"maximum":65536}}),
+        &["target"],
+    );
+    add(
+        "wait",
+        "Wait for completion, or return current status after timeout (seconds).",
+        json!({"target":string,"timeout":{"type":"integer","minimum":0,"maximum":120}}),
+        &["target"],
+    );
+    add(
+        "stop",
+        "Apply the run's shutdown rule and return immediately. While stopping, use logs or wait. Set force:true for immediate tree termination. Human pins apply. Configure a service in runfader.json with shutdown.force_after_ms (milliseconds or \"never\") and optional shutdown.argv (instance-specific command).",
+        json!({"target":string,"force":{"type":"boolean"}}),
+        &["target"],
+    );
+    add(
+        "restart",
+        "Stop this run and launch a new generation. Human pins apply.",
+        target,
+        &["target"],
+    );
+    for (name, description) in [
+        (
+            "plan",
+            "Show the dependency order without starting anything.",
+        ),
+        (
+            "up",
+            "Start a configured service or group and its dependencies.",
+        ),
+        ("down", "Stop only runs owned exclusively by this group."),
+    ] {
+        add(name, description, json!({"service":string}), &["service"]);
+    }
+    specs
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Launch {
+    name: Option<String>,
+    argv: Vec<String>,
+    cwd: Option<PathBuf>,
+}
+fn brief(run: &Run) -> Value {
+    let mut row = json!({"id":run.id,"status":run.status,"actor":run.actor});
+    if let Some(name) = &run.name {
+        row["name"] = json!(name);
+    } else {
+        row["command"] = json!(run.argv.first());
+    }
+    if run.pinned {
+        row["pinned"] = json!(true);
+    }
+    if run.status == "stopping" {
+        row["stop_requested_ms"] = json!(run.stop_requested_ms);
+    }
+    if let Some(method) = &run.stop_method {
+        row["stop_method"] = json!(method);
+    }
+    if let Some(code) = run.exit_code {
+        row["exit_code"] = json!(code);
+    }
+    if let Some(client) = &run.client {
+        row["client"] = json!(client);
+    }
+    if let Some(err) = &run.error {
+        row["error"] = json!(err.chars().take(240).collect::<String>());
+    }
+    row
+}
+fn call(project: &Project, name: &str, args: &Value) -> Result<Value> {
+    let param = |k: &str| {
+        args[k]
+            .as_str()
+            .with_context(|| format!("expected string: {k}"))
+    };
+    let num = |k: &str| {
+        args.get(k)
+            .map(|v| {
+                v.as_u64()
+                    .with_context(|| format!("expected unsigned integer: {k}"))
+            })
+            .transpose()
+    };
+    let agent = Actor::Agent;
+    Ok(match name {
+        "list_tasks" => {
+            let limit = num("limit")?.unwrap_or(30);
+            ensure!(
+                (1..=100).contains(&limit),
+                "limit must be between 1 and 100"
+            );
+            let offset = usize::try_from(num("offset")?.unwrap_or(0))?;
+            let query = args
+                .get("query")
+                .map(|v| v.as_str().context("query must be a string"))
+                .transpose()?
+                .unwrap_or("");
+            Catalog::load(project)?.list(project, query, offset, limit as usize)
+        }
+        "run_task" => {
+            let name = param("name")?;
+            let mut fields = args.clone();
+            fields
+                .as_object_mut()
+                .context("expected task arguments")?
+                .remove("name");
+            let params: Parameters = serde_json::from_value(fields)?;
+            let launch = Catalog::load(project)?.run(project, name, &params, agent)?;
+            json!({"task":launch.task,"runs":launch.runs.iter().map(brief).collect::<Vec<_>>()})
+        }
+        "run" => {
+            let p: Launch = serde_json::from_value(args.clone())?;
+            let cwd = project
+                .root
+                .join(p.cwd.unwrap_or_default())
+                .canonicalize()?;
+            ensure!(
+                cwd.starts_with(&project.root) && cwd.is_dir(),
+                "cwd must be in this workspace"
+            );
+            brief(&project.launch(p.name, p.argv, cwd, agent)?)
+        }
+        "ps" => {
+            let flag = |k: &str| {
+                args.get(k)
+                    .map(|v| {
+                        v.as_bool()
+                            .with_context(|| format!("expected boolean: {k}"))
+                    })
+                    .transpose()
+            };
+            let detail = flag("detail")?.unwrap_or(false);
+            let present = |r: &Run| if detail { json!(r) } else { brief(r) };
+            if args.get("target").is_some() {
+                present(&project.resolve(param("target")?)?)
+            } else {
+                let limit = num("limit")?.unwrap_or(20);
+                ensure!(
+                    (1..=100).contains(&limit),
+                    "limit must be between 1 and 100"
+                );
+                let offset = usize::try_from(num("offset")?.unwrap_or(0))?;
+                let active = flag("active_only")?.unwrap_or(false);
+                let rows: Vec<_> = project
+                    .list()?
+                    .into_iter()
+                    .filter(|r| !active || r.active())
+                    .skip(offset)
+                    .take(limit as usize)
+                    .map(|r| present(&r))
+                    .collect();
+                json!(rows)
+            }
+        }
+        "logs" => json!(project.plain_logs(
+            param("target")?,
+            num("cursor")?,
+            num("max_bytes")?.unwrap_or(2048)
+        )?),
+        "wait" => brief(&project.wait(param("target")?, num("timeout")?.unwrap_or(15))?),
+        "stop" => {
+            let force = args
+                .get("force")
+                .map(|v| v.as_bool().context("force must be a boolean"))
+                .transpose()?
+                .unwrap_or(false);
+            brief(&project.stop(param("target")?, agent, force)?)
+        }
+        "restart" => brief(&project.restart(param("target")?, agent)?),
+        "plan" => json!(services::plan(project, param("service")?)?),
+        "up" => json!(
+            services::up(project, param("service")?, agent)?
+                .iter()
+                .map(brief)
+                .collect::<Vec<_>>()
+        ),
+        "down" => json!(
+            services::down(project, param("service")?, agent)?
+                .iter()
+                .map(brief)
+                .collect::<Vec<_>>()
+        ),
+        _ => bail!("unknown tool {name}"),
+    })
+}
+fn error(id: &Value, code: i32, msg: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}})
+}
+pub fn serve(mut project: Project) -> Result<()> {
+    let mut workers: Vec<(bool, std::thread::JoinHandle<Result<()>>)> = Vec::new();
+    let mut initialized = false;
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request = serde_json::from_str::<Value>(&line);
+        let response = match request {
+            Err(_) => error(&Value::Null, -32700, "Invalid JSON"),
+            Ok(req) => {
+                let id = &req["id"];
+                if req["jsonrpc"] != "2.0" || !req["method"].is_string() {
+                    error(id, -32600, "Invalid request")
+                } else if req.get("id").is_none() {
+                    continue;
+                } else {
+                    let result = match req["method"].as_str() {
+                        Some("initialize") => {
+                            initialized = true;
+                            project.client = req["params"]["clientInfo"]["name"]
+                                .as_str()
+                                .map(|s| s.chars().filter(|c| !c.is_control()).take(80).collect());
+                            const VERSIONS: &[&str] =
+                                &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+                            let version = req["params"]["protocolVersion"]
+                                .as_str()
+                                .filter(|v| VERSIONS.contains(v))
+                                .unwrap_or(VERSIONS[0]);
+                            Ok(
+                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project servers, workers and long-running checks so the developer can see them. Discover project tasks with list_tasks, then run_task by exact name. Look up an existing named run with ps before starting it. Restart the managed instance when requested; leave human pins in place. For a configured group use plan and up. To author a project map, put launch dependencies in runfader.json and labeled runtime links in runfader.map.json (links with from, to, label). Read logs incrementally with the run ID and next_cursor; wait for completion instead of repeatedly polling."}),
+                            )
+                        }
+                        Some("ping") => Ok(json!({})),
+                        _ if !initialized => Err((-32002, "Initialize first")),
+                        Some("tools/list") => Ok(json!({"tools":tools()})),
+                        Some("tools/call") => {
+                            if let Some(name) = req["params"]["name"].as_str() {
+                                let args =
+                                    req["params"].get("arguments").cloned().unwrap_or(json!({}));
+                                if !tools().iter().any(|t| t["name"] == name) {
+                                    Err((-32602, "Unknown tool"))
+                                } else {
+                                    workers.retain(|(_, job)| !job.is_finished());
+                                    let waiting = matches!(name, "wait" | "restart" | "down");
+                                    if workers.len() >= 32
+                                        || (waiting
+                                            && workers.iter().filter(|(w, _)| *w).count() >= 16)
+                                    {
+                                        Ok(
+                                            json!({"isError":true,"content":[{"type":"text","text":"Too many concurrent requests; retry shortly"}]}),
+                                        )
+                                    } else {
+                                        let project = project.clone();
+                                        let name = name.to_owned();
+                                        let id = id.clone();
+                                        let worker = std::thread::spawn(move || {
+                                            let value = call(&project, &name, &args);
+                                            let failed = value.is_err();
+                                            let text = match value {
+                                                Ok(v) => v.to_string(),
+                                                Err(e) => format!("{e:#}"),
+                                            };
+                                            respond(
+                                                &json!({"jsonrpc":"2.0","id":id,"result":{"isError":failed,"content":[{"type":"text","text":text}]}}),
+                                            )
+                                        });
+                                        workers.push((waiting, worker));
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                Err((-32602, "Expected tool name"))
+                            }
+                        }
+                        _ => Err((-32601, "Method not found")),
+                    };
+                    match result {
+                        Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
+                        Err((code, msg)) => error(id, code, msg),
+                    }
+                }
+            }
+        };
+        respond(&response)?;
+    }
+    for (_, worker) in workers {
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("MCP worker stopped unexpectedly"))??;
+    }
+    Ok(())
+}
+fn respond(response: &Value) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{response}")?;
+    out.flush()?;
+    Ok(())
+}

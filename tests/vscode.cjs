@@ -1,0 +1,277 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const vscode = require('vscode');
+const fs = require('node:fs/promises');
+const execute = promisify(execFile);
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function eventually(check) {
+  const end = Date.now() + 12000;
+  while (Date.now() < end) {
+    const value = await check();
+    if (value) return value;
+    await pause(100);
+  }
+  throw Error('Timed out waiting for extension state');
+}
+
+exports.run = async () => {
+  const ext = vscode.extensions.getExtension('timeofanarchy.runfader');
+  assert.ok(ext);
+  const api = await ext.activate();
+  await api.ready;
+  const folder = vscode.workspace.workspaceFolders[0];
+  const definitions = api.mcpProvider.provideMcpServerDefinitions();
+  assert.deepEqual(
+    definitions.map((d) => d.args),
+    [['--project', folder.uri.fsPath, 'mcp']],
+  );
+  assert.equal(definitions[0].cwd.fsPath, folder.uri.fsPath);
+  assert.ok((await fs.stat(definitions[0].command)).isFile());
+  const cli = async (...args) =>
+    JSON.parse(
+      (
+        await execute(
+          path.join(ext.extensionPath, 'bin', 'runfader.exe'),
+          ['--json', '--project', folder.uri.fsPath, ...args],
+          { windowsHide: true },
+        )
+      ).stdout,
+    );
+  const find = async (id, label) => {
+    const group = (await api.provider.getChildren()).find(
+      (g) => g.label === label,
+    );
+    return (
+      group &&
+      (await api.provider.getChildren(group)).find((n) => n.run.id === id)
+    );
+  };
+  const task = await cli(
+    'run',
+    '--name',
+    'live-check',
+    '--',
+    'powershell.exe',
+    '-NoProfile',
+    '-Command',
+    'Write-Output ("view-log-" + $PID); Start-Sleep -Seconds 1; Write-Output ("tail-log-" + $PID); Start-Sleep -Seconds 60',
+  );
+  // Deliberately collide with the built-in service "stack".
+  const detected = 'fixture: stack';
+  const provider = vscode.tasks.registerTaskProvider('runfaderFixture', {
+    provideTasks: () => [
+      new vscode.Task(
+        { type: 'runfaderFixture', id: 'example' },
+        folder,
+        'stack',
+        'fixture',
+        new vscode.ProcessExecution('powershell.exe', [
+          '-NoProfile',
+          '-Command',
+          'Write-Output provider-discovery',
+        ]),
+      ),
+    ],
+    resolveTask: () => undefined,
+  });
+  async function mcp(name, args) {
+    const packets = [
+      {
+        method: 'initialize',
+        id: 1,
+        params: {
+          protocolVersion: '2025-06-18',
+          clientInfo: { name: 'editor parity test', version: '1' },
+          capabilities: {},
+        },
+      },
+      { method: 'notifications/initialized' },
+      { method: 'tools/call', id: 2, params: { name, arguments: args } },
+    ];
+    const raw = await new Promise((resolve, reject) => {
+      const child = execFile(
+        definitions[0].command,
+        definitions[0].args,
+        { windowsHide: true },
+        (err, stdout) => (err ? reject(err) : resolve(stdout)),
+      );
+      child.stdin.end(
+        packets
+          .map((m) => JSON.stringify({ jsonrpc: '2.0', ...m }))
+          .join('\n') + '\n',
+      );
+    });
+    const result = JSON.parse(raw.trim().split(/\r?\n/).at(-1)).result;
+    assert.equal(result.isError, false, result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  }
+  try {
+    const { projectConfig, buildGraph } = require(
+      path.join(ext.extensionPath, 'project-map.js'),
+    );
+    await fs.writeFile(
+      path.join(folder.uri.fsPath, 'runfader.json'),
+      JSON.stringify({
+        services: {
+          probe: {
+            shutdown: { argv: ['powershell.exe', '-NoProfile', '-Command', 'exit 0'], force_after_ms: 'never' },
+            argv: [
+              'powershell.exe',
+              '-NoProfile',
+              '-Command',
+              'Start-Sleep 30',
+            ],
+          },
+          stack: { depends_on: ['probe'] },
+        },
+      }),
+    );
+    await fs.writeFile(
+      path.join(folder.uri.fsPath, 'runfader.map.json'),
+      JSON.stringify({
+        nodes: { probe: { label: 'Probe', task: 'dev:service' } },
+      }),
+    );
+    const conf = await projectConfig(folder.uri.fsPath);
+    const entries = await api.listTasks(folder);
+    assert.equal(entries.find((e) => e.name === 'stack').service, 'stack');
+    assert.deepEqual(entries, (await mcp('list_tasks', { limit: 100 })).tasks);
+    assert.ok(
+      entries.some((e) => e.name === detected),
+      'provider task should appear in catalog: ' + JSON.stringify(entries),
+    );
+    const providerRun = (await mcp('run_task', { name: detected })).runs[0];
+    assert.equal((await cli('wait', providerRun.id)).exit_code, 0);
+    assert.match(
+      (await cli('logs', providerRun.id)).text,
+      /provider-discovery/,
+    );
+    const data = { catalog: new Map(entries.map((e) => [e.name, e])) };
+    assert.ok(
+      data.catalog.has('compound'),
+      'Configured compound task missing: ' + [...data.catalog.keys()],
+    );
+    const terminals = vscode.window.terminals.length;
+    const quoted = await api.launchTask(
+      folder,
+      data.catalog.get('shell-args'),
+      data,
+    );
+    assert.equal((await cli('wait', quoted.id)).exit_code, 0);
+    assert.match((await cli('logs', quoted.id)).text, /a b & c's \$literal/);
+    const compound = await api.launchTask(
+      folder,
+      data.catalog.get('compound'),
+      data,
+    );
+    assert.equal((await cli('wait', compound.id)).exit_code, 0);
+    const output = (await cli('logs', compound.id)).text;
+    assert.equal(output.split('fixture value').length, 2);
+    assert.match(output, /dir with spaces/);
+    const rerun = await cli('--agent', 'restart', compound.id);
+    assert.equal((await cli('wait', rerun.id)).exit_code, 0);
+    const fail = await api.launchTask(
+      folder,
+      data.catalog.get('failure'),
+      data,
+    );
+    assert.equal((await cli('wait', fail.id)).exit_code, 4);
+    assert.doesNotMatch((await cli('logs', fail.id)).text, /fixture value/);
+    const [probe] = await cli('up', 'stack');
+    try {
+      const [same] = await api.launchTask(
+        folder,
+        data.catalog.get('dev:service'),
+        data,
+      );
+      assert.equal(same.id, probe.id);
+      assert.equal(
+        (await mcp('run_task', { name: 'dev:service' })).runs[0].id,
+        probe.id,
+      );
+      assert.deepEqual(await cli('groups'), ['stack']);
+      const graph = buildGraph(conf, await cli('ps'), await cli('groups'));
+      assert.equal(graph.nodes.find((n) => n.id === 'stack').active, 1);
+      const panel = await vscode.commands.executeCommand(
+        'runfader.map',
+        folder,
+      );
+      assert.ok(
+        panel?.webview.html.includes('runfader') ||
+          panel?.webview.html.includes('Runfader'),
+      );
+      panel.dispose();
+      const activeProbe = await eventually(() => find(probe.id, 'Active'));
+      await vscode.commands.executeCommand('runfader.stop', activeProbe);
+      const draining = await eventually(async () => {
+        const row = await find(probe.id, 'Active');
+        return row?.run.status === 'stopping' && row;
+      });
+      assert.match(api.provider.getTreeItem(draining).contextValue, /stopping-force/);
+      const stoppingMap = buildGraph(conf, await cli('ps'), await cli('groups'));
+      assert.equal(stoppingMap.nodes.find((n) => n.id === 'stack').status, 'stopping');
+      assert.ok(stoppingMap.nodes.find((n) => n.id === 'probe').run.stoppingSince);
+      await vscode.commands.executeCommand('runfader.logs', draining);
+      await vscode.commands.executeCommand('runfader.forceStop', draining);
+      assert.equal((await cli('wait', probe.id)).stop_method, 'forced');
+    } finally {
+      await cli('stop', probe.id, '--force');
+    }
+    assert.equal(vscode.window.terminals.length, terminals);
+    const row = await eventually(() => find(task.id, 'Active'));
+    assert.match(api.provider.getTreeItem(row).description, /running/);
+    await vscode.commands.executeCommand('runfader.logs', row);
+    const logged = (pid) =>
+      vscode.workspace.textDocuments.some(
+        (d) =>
+          d.uri.scheme === 'output' && d.getText().includes('view-log-' + pid),
+      );
+    await eventually(() => logged(task.pid));
+    await eventually(() =>
+      vscode.workspace.textDocuments.some(
+        (d) =>
+          d.uri.scheme === 'output' &&
+          d.getText().includes('tail-log-' + task.pid),
+      ),
+    );
+    await vscode.commands.executeCommand('runfader.pin', row);
+    await assert.rejects(cli('--agent', 'restart', 'live-check'), /pinned/);
+    await vscode.commands.executeCommand('runfader.unpin', row);
+    const newer = await cli('--agent', 'restart', 'live-check');
+    await eventually(() => find(task.id, 'History'));
+    const next = await eventually(() => find(newer.id, 'Active'));
+    await eventually(() => logged(newer.pid));
+    await vscode.commands.executeCommand('runfader.stop', next);
+    await eventually(() => find(newer.id, 'History'));
+    const { sgrFilter } = require(path.join(ext.extensionPath, 'color-log.js'));
+    const ansi = sgrFilter();
+    assert.equal(
+      ansi('one\x1b[') +
+        ansi('32mgreen\x1b]0;title') +
+        ansi('\x07\x1b[2J\x1b[0m\n'),
+      'one\x1b[32mgreen\x1b[0m\r\n',
+    );
+    await vscode.commands.executeCommand('runfader.logsColor', next);
+    const viewer = await eventually(() =>
+      vscode.window.terminals.find((t) => t.name === 'Runfader · Color Log'),
+    );
+    viewer.dispose();
+    await cli(
+      'run',
+      '--name',
+      'editor-survivor',
+      '--',
+      'powershell.exe',
+      '-NoProfile',
+      '-Command',
+      'Write-Output "independent"; Start-Sleep -Seconds 60',
+    );
+    await fs.writeFile(process.env.RUNFADER_TEST_RESULT, 'passed', 'utf8');
+  } finally {
+    provider.dispose();
+    await cli('stop', 'live-check');
+  }
+};

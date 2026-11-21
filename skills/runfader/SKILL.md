@@ -1,0 +1,14 @@
+---
+name: runfader
+description: Manage workspace servers, workers, and long-running checks through the shared Runfader console. Use the agent-mode CLI as a fallback when Runfader MCP is unavailable.
+---
+
+Use the Runfader MCP server for the intended workspace when connected. For a named service, check its current run before starting another. A human pin reserves control. If a process is external to Runfader, coordinate with its owner before switching launchers.
+
+Find a project task with `list_tasks` and a short `query`. Use its exact name in `run_task` and supply any declared `inputs` or required `file`. Use the returned run IDs for logs and waits. The CLI fallback is `runfader --agent --json list-tasks --query TEXT` followed by `runfader --agent --json run-task NAME`.
+
+For CLI-only clients, start in the project root. Use `runfader --agent --json ps` to find runs and `runfader --agent --json restart NAME` for a requested restart. Use `plan GROUP` to inspect configured dependencies and `up GROUP` to launch them. For an ad hoc background command, use `run --name NAME -- PROGRAM ARG...`.
+
+Use the returned run ID when waiting or reading logs. With MCP, request more bytes only when the short tail misses a relevant event. Continue from `next_cursor` on the same run. Report its name and exit status so the developer can find it in the panel.
+
+For a workspace process map, put launch dependencies in `runfader.json` under `services.<id>.depends_on`. In the optional sibling `runfader.map.json`, use `nodes.<id>` for label, description and an exact VS Code task label in `task`. Add confirmed runtime relationships as `links` entries with `from`, `to` and a short `label`. Choose stable service IDs and leave coordinates to the viewer.

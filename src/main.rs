@@ -1,0 +1,259 @@
+mod catalog;
+mod environment;
+mod lifecycle;
+mod logstore;
+mod maintenance;
+mod mcp;
+mod services;
+mod shutdown;
+mod store;
+mod task;
+#[cfg(windows)]
+mod windows_job;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+};
+use store::{Actor, Project};
+
+#[derive(Parser)]
+#[command(name = "runfader", version, about = "Shared local process console")]
+struct Cli {
+    /// Workspace directory. Defaults to the closest runfader.json or Git root.
+    #[arg(long, global = true)]
+    project: Option<PathBuf>,
+    /// Print a machine-readable response.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Identify CLI actions as agent actions and respect human pins.
+    #[arg(long, global = true)]
+    agent: bool,
+    #[command(subcommand)]
+    action: Action,
+}
+#[derive(Subcommand)]
+enum Action {
+    /// Start a background command and return its run ID.
+    Run {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(required = true, last = true)]
+        argv: Vec<String>,
+    },
+    /// Show current and previous runs.
+    Ps,
+    /// Preview removal of older completed runs. Use --apply to remove them.
+    Prune {
+        #[arg(long, default_value_t = 100)]
+        keep: usize,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// List shared project tasks, optionally filtering their names.
+    ListTasks {
+        #[arg(long, default_value = "")]
+        query: String,
+    },
+    /// Start a shared catalog task by its exact name.
+    RunTask {
+        name: String,
+        #[arg(long)]
+        params_stdin: bool,
+    },
+    /// Launch a resolved VS Code task recipe supplied on stdin.
+    Task {
+        #[arg(long)]
+        name: String,
+    },
+    #[command(hide = true)]
+    ExecuteTask { digest: String },
+    /// Read up to 64 KiB of combined stdout and stderr. Default: tail.
+    Logs {
+        target: String,
+        #[arg(long)]
+        plain: bool,
+        #[arg(long)]
+        cursor: Option<u64>,
+    },
+    /// Apply the run's shutdown policy, or force its process tree to exit.
+    Stop {
+        target: String,
+        #[arg(long)]
+        force: bool,
+        /// Return the run status as soon as the request is accepted.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Start a new generation using the original arguments and directory.
+    Restart { target: String },
+    /// Reserve a run for human control.
+    Pin { target: String },
+    /// Restore agent controls.
+    Unpin { target: String },
+    /// Wait up to the timeout for a run to finish.
+    Wait {
+        target: String,
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+    },
+    /// Start a service and its dependencies from runfader.json.
+    Up { service: String },
+    /// Preview dependency order without starting processes.
+    Plan { service: String },
+    /// List recorded groups that can be stopped.
+    Groups,
+    /// Stop runs owned by this group, retaining shared dependencies.
+    Down { service: String },
+    /// Serve MCP over stdin and stdout.
+    Mcp,
+    #[command(hide = true)]
+    Supervise { id: String },
+    #[command(hide = true)]
+    Location,
+}
+
+fn main() {
+    if let Err(err) = execute() {
+        eprintln!("runfader: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn execute() -> Result<()> {
+    let cli = Cli::parse();
+    let project = Project::open(cli.project.as_deref())?;
+    let actor = if cli.agent {
+        Actor::Agent
+    } else {
+        Actor::Human
+    };
+    let value = match cli.action {
+        Action::Mcp => return mcp::serve(project),
+        Action::Supervise { id } => return project.supervise(&id),
+        Action::Location => json!(lifecycle::display_path(&project.storage)),
+        Action::Ps => json!(project.list()?),
+        Action::Prune { keep, apply } => json!(project.prune(keep, apply)?),
+        Action::ListTasks { query } => {
+            catalog::Catalog::load(&project)?.list(&project, &query, 0, usize::MAX)
+        }
+        Action::RunTask { name, params_stdin } => {
+            let params = if params_stdin {
+                serde_json::from_reader(io::stdin().lock())?
+            } else {
+                catalog::Parameters::default()
+            };
+            json!(catalog::Catalog::load(&project)?.run(&project, &name, &params, actor)?)
+        }
+        Action::Task { name } => json!(task::launch(&project, name, actor)?),
+        Action::ExecuteTask { digest } => std::process::exit(task::execute(&project, &digest)?),
+        Action::Run { name, argv } => {
+            json!(project.launch(name, argv, project.cwd.clone(), actor)?)
+        }
+        Action::Stop {
+            target,
+            force,
+            no_wait,
+        } => {
+            let run = project.stop(&target, actor, force)?;
+            json!(if no_wait {
+                run
+            } else {
+                project.wait_for_stop(run)?
+            })
+        }
+        Action::Restart { target } => json!(project.restart(&target, actor)?),
+        Action::Pin { target } => {
+            anyhow::ensure!(!cli.agent, "only humans can pin runs");
+            json!(project.pin(&target, true)?)
+        }
+        Action::Unpin { target } => {
+            anyhow::ensure!(!cli.agent, "only humans can unpin runs");
+            json!(project.pin(&target, false)?)
+        }
+        Action::Up { service } => json!(services::up(&project, &service, actor)?),
+        Action::Plan { service } => json!(services::plan(&project, &service)?),
+        Action::Groups => json!(services::groups(&project)?),
+        Action::Down { service } => json!(services::down(&project, &service, actor)?),
+        Action::Wait { target, timeout } => json!(project.wait(&target, timeout)?),
+        Action::Logs {
+            target,
+            cursor,
+            plain,
+        } => {
+            let page = if plain {
+                project.plain_logs(&target, cursor, 65536)?
+            } else {
+                project.logs(&target, cursor)?
+            };
+            if !cli.json {
+                io::stdout().write_all(page.text.as_bytes())?;
+                return Ok(());
+            }
+            json!(page)
+        }
+    };
+    if cli.json {
+        println!("{}", serde_json::to_string(&value)?);
+    } else {
+        print_result(&value)?;
+    }
+    Ok(())
+}
+fn print_result(value: &Value) -> Result<()> {
+    if let Some(tasks) = value["tasks"].as_array() {
+        if let Some(warning) = value["warning"].as_str() {
+            eprintln!("{warning}");
+        }
+        for t in tasks {
+            println!(
+                "{}  [{}]{}",
+                t["name"].as_str().unwrap_or_default(),
+                t["source"].as_str().unwrap_or_default(),
+                t["unavailable"]
+                    .as_str()
+                    .map(|s| format!("  ({s})"))
+                    .unwrap_or_default()
+            );
+        }
+        return Ok(());
+    }
+    if let Some(runs) = value.get("runs") {
+        return print_result(runs);
+    }
+    if let Some(items) = value.as_array() {
+        if items.is_empty() {
+            println!("No runs in this project.");
+        }
+        for item in items {
+            print_result(item)?;
+        }
+    } else if let Some(path) = value.as_str() {
+        println!("{path}");
+    } else if value.get("id").is_some() {
+        let s = |key: &str| value[key].as_str().unwrap_or("-");
+        println!(
+            "{}  {:<11}  {}  [{}]  {}",
+            s("id"),
+            s("status"),
+            s("name"),
+            s("actor"),
+            value["argv"]
+                .as_array()
+                .context("missing argv")?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        if let Some(error) = value["error"].as_str() {
+            eprintln!("{error}");
+        }
+    } else {
+        bail!("unexpected response")
+    }
+    Ok(())
+}

@@ -1,0 +1,25 @@
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+Push-Location $root
+try {
+    cargo build --release --locked
+    if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed' }
+    $manifest = Get-Content -LiteralPath extension/package.json -Raw | ConvertFrom-Json
+    $hostInfo = rustc -vV
+    if ($hostInfo -notcontains 'host: x86_64-pc-windows-msvc') { throw 'This package targets native Windows x64' }
+    $dist = Join-Path $root 'dist'
+    $bin = Join-Path $root 'extension/bin'
+    New-Item -ItemType Directory -Force -Path $dist,$bin | Out-Null
+    Copy-Item -LiteralPath target/release/runfader.exe -Destination $bin
+    Copy-Item -LiteralPath target/release/runfader.exe -Destination $dist
+    Copy-Item -LiteralPath README.md -Destination extension/README.md
+    $skillDir = Join-Path $root 'extension/skills/runfader'
+    New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
+    Copy-Item -LiteralPath skills/runfader/SKILL.md -Destination $skillDir
+    Set-Location -LiteralPath extension
+    $package = Join-Path $dist ("runfader-win32-x64-" + $manifest.version + ".vsix")
+    npx.cmd --yes --package @vscode/vsce@4.1.1 -- vsce package --no-dependencies --target win32-x64 --allow-missing-repository --skip-license --out $package
+    if ($LASTEXITCODE -ne 0) { throw 'VSIX packaging failed' }
+} finally {
+    Pop-Location
+}

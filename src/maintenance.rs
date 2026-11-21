@@ -1,0 +1,213 @@
+use crate::store::{Project, Run, check_name, write_json};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Serialize, Deserialize)]
+struct Pointer {
+    revision: u128,
+    id: Option<String>,
+}
+fn revision(dir: &Path) -> Result<u128> {
+    Ok(fs::metadata(dir)?
+        .modified()?
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos())
+}
+impl Project {
+    pub(crate) fn named(&self, name: &str) -> Result<Option<Run>> {
+        check_name(name)?;
+        let dir = self.storage.join("lookup");
+        fs::create_dir_all(&dir)?;
+        let file = dir.join(format!("{:x}.json", Sha256::digest(name)));
+        let stamp = revision(&self.storage)?;
+        let cached = fs::read(&file)
+            .ok()
+            .and_then(|v| serde_json::from_slice::<Pointer>(&v).ok());
+        let old = cached
+            .as_ref()
+            .and_then(|c| c.id.as_deref())
+            .and_then(|id| self.dir(id).ok())
+            .and_then(|d| self.read_run(&d).ok())
+            .filter(|r| r.name.as_deref() == Some(name));
+        if cached
+            .as_ref()
+            .is_some_and(|p| p.revision == stamp && (p.id.is_none() || old.is_some()))
+            || old.as_ref().is_some_and(Run::active)
+        {
+            return Ok(old);
+        }
+        // Older binaries can publish generations without maintaining our index.
+        let mut dirs = Vec::new();
+        for entry in fs::read_dir(&self.storage)? {
+            let entry = entry?;
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if let Some(ms) = id
+                .strip_prefix("r-")
+                .and_then(|s| s.split_once('-'))
+                .and_then(|(s, _)| s.parse::<u64>().ok())
+            {
+                if old
+                    .as_ref()
+                    .is_some_and(|r| (ms, id.as_str()) <= (r.created_ms, r.id.as_str()))
+                {
+                    continue;
+                }
+                dirs.push((ms, id, entry.path()));
+            }
+        }
+        dirs.sort_unstable_by(|a, b| b.cmp(a));
+        let mut found = old;
+        let mut complete = true;
+        for (_, _, d) in dirs {
+            if !d.join("state.json").is_file() {
+                complete = false;
+                continue;
+            }
+            match self.read_run(&d) {
+                Ok(r) if r.name.as_deref() == Some(name) => {
+                    found = Some(r);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) if !d.exists() => {
+                    complete = false;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if complete && found.is_some() {
+            write_json(
+                &file,
+                &Pointer {
+                    revision: stamp,
+                    id: found.as_ref().map(|r| r.id.clone()),
+                },
+            )?;
+        }
+        Ok(found)
+    }
+
+    pub fn prune(&self, keep: usize, apply: bool) -> Result<Vec<String>> {
+        let _guard = self.exclusive()?;
+        self.prune_locked(keep, apply, false, None)
+    }
+    fn prune_locked(
+        &self,
+        keep: usize,
+        apply: bool,
+        automatic: bool,
+        protected: Option<&str>,
+    ) -> Result<Vec<String>> {
+        if apply {
+            self.clear_retired()?;
+        }
+        let claims = crate::services::protected(self)?;
+        let mut candidates = vec![];
+        for run in self.list()? {
+            if !matches!(run.status.as_str(), "exited" | "failed" | "stopped")
+                || run.pinned
+                || protected == Some(run.id.as_str())
+                || claims.contains(&run.id)
+                || self.transitioning(&run)?
+            {
+                continue;
+            }
+            let dir = self.dir(&run.id)?;
+            if automatic && !dir.join("environment.bin").is_file() {
+                continue;
+            }
+            candidates.push((run, dir));
+        }
+        let mut removed = vec![];
+        for (run, dir) in candidates.into_iter().skip(keep) {
+            if apply {
+                self.remove_record(&dir, &run)?;
+            }
+            removed.push(run.id);
+        }
+        Ok(removed)
+    }
+    fn remove_record(&self, dir: &Path, run: &Run) -> Result<()> {
+        ensure!(
+            dir.parent() == Some(self.storage.as_path())
+                && dir.file_name().and_then(|s| s.to_str()) == Some(run.id.as_str()),
+            "invalid history path"
+        );
+        ensure!(
+            dir.canonicalize()? == self.storage.canonicalize()?.join(&run.id),
+            "history record outside project storage"
+        );
+        let trash = self.storage.join("pruning");
+        fs::create_dir_all(&trash)?;
+        ensure!(
+            trash.canonicalize()? == self.storage.canonicalize()?.join("pruning"),
+            "invalid prune directory"
+        );
+        let tmp = trash.join(&run.id);
+        fs::rename(dir, &tmp).context("retiring run record")?;
+        fs::remove_dir_all(&tmp).context("removing retired run")?;
+        Ok(())
+    }
+    // A locked file on Windows can interrupt deletion after the atomic retirement.
+    fn clear_retired(&self) -> Result<()> {
+        let trash = self.storage.join("pruning");
+        if !trash.exists() {
+            return Ok(());
+        }
+        let root = self.storage.canonicalize()?.join("pruning");
+        ensure!(trash.canonicalize()? == root, "invalid prune directory");
+        for entry in fs::read_dir(trash)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|s| self.dir(s).is_ok()) && entry.file_type()?.is_dir() {
+                let path = entry.path();
+                ensure!(
+                    path.canonicalize()? == root.join(&name),
+                    "retired record outside prune directory"
+                );
+                fs::remove_dir_all(path)?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn auto_prune_locked(&self, protected: Option<&str>) -> Result<()> {
+        let keep = std::env::var("RUNFADER_HISTORY_LIMIT")
+            .ok()
+            .map(|v| v.parse::<usize>())
+            .transpose()?
+            .unwrap_or(100);
+        let dir = self.storage.join("lookup");
+        fs::create_dir_all(&dir)?;
+        let stamp = dir.join("retention");
+        if fs::metadata(&stamp)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|t| t.as_secs() < 60)
+        {
+            return Ok(());
+        }
+        self.prune_locked(keep, true, true, protected)?;
+        fs::write(stamp, b"")?;
+        Ok(())
+    }
+    pub(crate) fn publish_name(&self, run: &Run) -> Result<()> {
+        if let Some(name) = &run.name {
+            let dir = self.storage.join("lookup");
+            write_json(
+                &dir.join(format!("{:x}.json", Sha256::digest(name))),
+                &Pointer {
+                    revision: revision(&self.storage)?,
+                    id: Some(run.id.clone()),
+                },
+            )?;
+        }
+        Ok(())
+    }
+}

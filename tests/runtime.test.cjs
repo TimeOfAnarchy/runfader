@@ -1,0 +1,492 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path'),
+  os = require('node:os'),
+  fs = require('node:fs/promises');
+const { execFile, spawn } = require('node:child_process');
+const { promisify } = require('node:util'),
+  { createInterface } = require('node:readline');
+const exe =
+  process.env.RUNFADER_TEST_BINARY ||
+  path.resolve(
+    'target/release/runfader' + (process.platform === 'win32' ? '.exe' : ''),
+  );
+const execute = promisify(execFile),
+  pause = (ms) => new Promise((r) => setTimeout(r, ms));
+async function fixture(t, extra = {}) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'Runfader runtime '));
+  const env = {
+    ...process.env,
+    RUNFADER_STATE_DIR: path.join(root, 'state'),
+    ...extra,
+  };
+  const invoke = async (vars, ...args) =>
+    JSON.parse(
+      (
+        await execute(exe, ['--project', root, '--json', ...args], {
+          env: vars,
+          windowsHide: true,
+        })
+      ).stdout,
+    );
+  const call = (...args) => invoke(env, ...args);
+  t.after(async () => {
+    for (const r of await call('ps'))
+      if (['running', 'stopping', 'starting'].includes(r.status))
+        await call('stop', r.id, '--force');
+    await fs.rm(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 6,
+      retryDelay: 100,
+    });
+  });
+  return { root, env, call, invoke };
+}
+async function output(call, id, pattern) {
+  for (let n = 0; n < 70; n++) {
+    const s = (await call('logs', id)).text;
+    if (pattern.test(s)) return s;
+    await pause(50);
+  }
+  throw Error('Timed out reading test log');
+}
+function mcp(t, f) {
+  const proc = spawn(exe, ['--project', f.root, 'mcp'], {
+    env: f.env,
+    stdio: ['pipe', 'pipe', 'inherit'],
+    windowsHide: true,
+  });
+  const pending = new Map();
+  let id = 0;
+  const lines = createInterface({ input: proc.stdout });
+  lines.on('line', (s) => {
+    const msg = JSON.parse(s);
+    const p = pending.get(msg.id);
+    if (p) {
+      pending.delete(msg.id);
+      msg.error ? p.reject(Error(msg.error.message)) : p.resolve(msg.result);
+    }
+  });
+  proc.on('exit', () => {
+    for (const p of pending.values()) p.reject(Error('MCP server exited'));
+    pending.clear();
+  });
+  t.after(() => {
+    proc.stdin.end();
+    proc.kill();
+  });
+  function request(method, params) {
+    const key = ++id;
+    return new Promise((resolve, reject) => {
+      pending.set(key, { resolve, reject });
+      proc.stdin.write(
+        JSON.stringify({ jsonrpc: '2.0', id: key, method, params }) + '\n',
+      );
+    });
+  }
+  return {
+    request,
+    init: () =>
+      request('initialize', {
+        protocolVersion: '2025-11-25',
+        clientInfo: { name: 'runtime-test', version: '1' },
+        capabilities: {},
+      }),
+    async tool(name, args) {
+      const r = await request('tools/call', { name, arguments: args });
+      assert.equal(r.isError, false, r.content[0].text);
+      return JSON.parse(r.content[0].text);
+    },
+  };
+}
+test(
+  'recovery after supervisor crash checks process identity and respects pins',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const { call } = await fixture(t);
+    const argv = [
+      process.execPath,
+      '-e',
+      'console.log(process.ppid);setInterval(()=>{},1000)',
+    ];
+    const api = await call('run', '--name', 'api', '--', ...argv);
+    const supervisor = Number((await output(call, api.id, /^\d+/)).trim());
+    assert.ok(
+      supervisor > 0 && supervisor !== process.pid && supervisor !== api.pid,
+    );
+    await call('pin', api.id);
+    process.kill(supervisor, 'SIGKILL');
+    await assert.rejects(
+      call('--agent', 'run', '--name', 'api', '--', ...argv),
+      /pinned/,
+    );
+    assert.equal((await call('wait', api.id, '--timeout', '1')).status, 'lost');
+    await call('unpin', api.id);
+    const newer = await call('run', '--name', 'api', '--', ...argv);
+    assert.notEqual(newer.id, api.id);
+    assert.equal((await call('wait', api.id)).stop_method, 'recovered');
+    const other = Number((await output(call, newer.id, /^\d+/)).trim());
+    process.kill(other, 'SIGKILL');
+    const stopped = await call('stop', 'api');
+    assert.equal(stopped.status, 'stopped');
+    const loc = await call('location');
+    const state = path.join(loc, stopped.id, 'state.json');
+    const old = JSON.parse(await fs.readFile(state, 'utf8'));
+    old.status = 'running';
+    old.pid = process.pid;
+    delete old.process_start;
+    await fs.writeFile(state, JSON.stringify(old));
+    await assert.rejects(call('stop', 'api'), /PID/); // live PID, legacy record
+    old.process_start = 1;
+    await fs.writeFile(state, JSON.stringify(old));
+    assert.equal((await call('stop', 'api')).status, 'stopped'); // recycled PID, leave it alone
+  },
+);
+test(
+  'Linux loss preserves a surviving process until its group ends',
+  { skip: process.platform !== 'linux' },
+  async (t) => {
+    const { call } = await fixture(t);
+    const argv = [
+      process.execPath,
+      '-e',
+      'console.log(process.ppid);setInterval(()=>{},1000)',
+    ];
+    const row = await call('run', '--name', 'orphan', '--', ...argv);
+    const parent = Number((await output(call, row.id, /^\d+/)).trim());
+    assert.ok(parent > 0 && parent !== process.pid && parent !== row.pid);
+    process.kill(parent, 'SIGKILL');
+    try {
+      await assert.rejects(call('stop', 'orphan'), /PID|process group/);
+      await assert.rejects(
+        call('run', '--name', 'orphan', '--', ...argv),
+        /PID|process group/,
+      );
+    } finally {
+      process.kill(row.pid, 'SIGKILL');
+    }
+    await pause(100);
+    assert.equal((await call('stop', 'orphan')).stop_method, 'recovered');
+  },
+);
+test('stop delivers a catchable signal, waits for cleanup and bounds an ignored signal', async (t) => {
+  const { root, call } = await fixture(t, { RUNFADER_STOP_GRACE_MS: '600' });
+  const sig = process.platform === 'win32' ? 'SIGINT' : 'SIGTERM';
+  const marker = path.join(root, 'cleanup');
+  const run = await call(
+    'run',
+    '--',
+    process.execPath,
+    '-e',
+    "process.on(process.argv[1],()=>setTimeout(()=>{require('node:fs').writeFileSync(process.argv[2],'clean');process.exit(0)},120));console.log('ready');setInterval(()=>{},1000)",
+    sig,
+    marker,
+  );
+  await output(call, run.id, /ready/);
+  const stopped = await call('stop', run.id);
+  assert.equal(stopped.stop_method, 'graceful');
+  assert.equal(await fs.readFile(marker, 'utf8'), 'clean');
+  const ignore = await call(
+    'run',
+    '--',
+    process.execPath,
+    '-e',
+    "process.on(process.argv[1],()=>{});console.log('ready');setInterval(()=>{},1000)",
+    sig,
+  );
+  await output(call, ignore.id, /ready/);
+  const start = Date.now();
+  assert.equal((await call('stop', ignore.id)).stop_method, 'forced');
+  assert.ok(Date.now() - start >= 550);
+});
+test('a worker drains once, remains observable and allows escalation during restart', { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, { RUNFADER_STOP_GRACE_MS: '80', RUNFADER_DRAIN_CHECK: 'original' });
+  const { call, root } = f, server = mcp(t, f);
+  await server.init();
+  const script = [
+    "const fs = require('node:fs');",
+    "fs.appendFileSync('requests', process.env.RUNFADER_RUN_ID + ' ' + process.env.RUNFADER_PID + ' ' + process.env.RUNFADER_DRAIN_CHECK + '\\n');",
+    "console.log('draining worker');",
+  ].join('\n');
+  await fs.mkdir(path.join(root, 'work'));
+  const worker = {
+    cwd: 'work',
+    argv: [process.execPath, '-e', 'console.log("ready");setInterval(()=>{},1000)'],
+    shutdown: { argv: [process.execPath, '-e', script], force_after_ms: 'never' },
+  };
+  const manifest = path.join(root, 'runfader.json');
+  await fs.writeFile(manifest, JSON.stringify({ services: { worker, stack: { depends_on: ['worker'] } } }));
+  const [run] = await call('up', 'stack');
+  const pending = await server.tool('stop', { target: run.id });
+  assert.equal(pending.status, 'stopping');
+  assert.ok(pending.stop_requested_ms);
+  await output(call, run.id, /draining worker/);
+  await server.tool('stop', { target: run.id });
+  const still = await server.tool('wait', { target: run.id, timeout: 1 });
+  assert.equal(still.status, 'stopping');
+  assert.equal((await server.tool('ps', { active_only: true }))[0].id, run.id);
+  await assert.rejects(call('run-task', 'worker'), /stopping/);
+  assert.equal(await fs.readFile(path.join(root, 'work', 'requests'), 'utf8'), run.id + ' ' + run.pid + ' original\n');
+  const side = await call('run', '--name', 'side', '--', process.execPath, '-e', 'console.log(123)');
+  assert.equal((await call('wait', side.id)).exit_code, 0);
+  await call('pin', run.id);
+  const denied = await server.request('tools/call', { name: 'stop', arguments: { target: run.id, force: true } });
+  assert.match(denied.content[0].text, /pinned/);
+  await call('unpin', run.id);
+
+  // This generation keeps its original rule. Its successor picks up the edited manifest.
+  worker.shutdown = { force_after_ms: 0 };
+  await fs.writeFile(manifest, JSON.stringify({ services: { worker, stack: { depends_on: ['worker'] } } }));
+  const restarting = server.tool('restart', { target: run.id });
+  await pause(100);
+  await server.tool('stop', { target: run.id, force: true });
+  const next = await restarting;
+  assert.notEqual(next.id, run.id);
+  assert.equal((await call('wait', run.id)).stop_method, 'forced');
+  assert.equal((await server.tool('ps', { target: next.id, detail: true })).previous, run.id);
+  assert.equal((await call('down', 'stack'))[0].id, next.id);
+  assert.equal((await call('wait', next.id)).stop_method, 'forced');
+});
+
+test('group shutdown preserves dependency order while a helper fails and a worker drains', { timeout: 20000 }, async (t) => {
+  const { root, call } = await fixture(t);
+  const idle = [process.execPath, '-e', 'setInterval(()=>{},1000)'];
+  const services = {
+    db: { argv: idle },
+    worker: { argv: idle, depends_on: ['db'], shutdown: { argv: [process.execPath, '-e', 'process.exit(13)'], force_after_ms: 'never' } },
+    second: { argv: idle },
+  };
+  await fs.writeFile(path.join(root, 'runfader.json'), JSON.stringify({ services }));
+  const [db, worker] = await call('up', 'worker');
+  const down = call('down', 'worker');
+  let waiting;
+  for (let i = 0; i < 60; i++) {
+    waiting = await call('wait', worker.id, '--timeout', '0');
+    if (waiting.error) break;
+    await pause(50);
+  }
+  assert.match(waiting.error, /13/);
+  assert.equal(waiting.status, 'stopping');
+  assert.equal((await call('wait', db.id, '--timeout', '0')).status, 'running');
+  await assert.rejects(call('up', 'worker'), /changing/);
+  await assert.rejects(call('restart', db.id), /taken down/);
+  const [other] = await call('up', 'second');
+  await call('stop', worker.id, '--force');
+  assert.deepEqual((await down).map((r) => r.id), [worker.id, db.id]);
+  assert.deepEqual(await call('groups'), ['second']);
+  assert.equal((await call('down', 'second'))[0].id, other.id);
+});
+
+test('a surviving descendant keeps its generation stopping after its parent exits', { timeout: 12000 }, async (t) => {
+  const { root, call } = await fixture(t, { RUNFADER_TEST_NODE: process.execPath });
+  const parent = [
+    "const child=require('node:child_process').spawn(process.execPath, ['-e','setInterval(()=>{},1000)'], {stdio:'ignore'});",
+    "console.log('child=' + child.pid);",
+    "setInterval(()=>{if(require('node:fs').existsSync('exit-parent'))process.exit(0)},40);",
+  ].join('\n');
+  // libuv's own Windows job can end a Node launcher's children when it exits.
+  // Use a foreground launcher that deliberately leaves its descendant running.
+  const argv = process.platform === 'win32' ? [
+    'powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+    "$p = [Diagnostics.ProcessStartInfo]::new($env:RUNFADER_TEST_NODE, '-e \"setInterval(()=>{},1000)\"'); $p.UseShellExecute = $false; $c = [Diagnostics.Process]::Start($p); Write-Output ('child=' + $c.Id); while (!(Test-Path -LiteralPath 'exit-parent')) { Start-Sleep -Milliseconds 40 }",
+  ] : [process.execPath, '-e', parent];
+  await fs.writeFile(path.join(root, 'runfader.json'), JSON.stringify({ services: { tree: {
+    argv,
+    shutdown: { argv: [process.execPath, '-e', "require('node:fs').writeFileSync('exit-parent','yes')"], force_after_ms: 'never' },
+  } } }));
+  const [r] = await call('up', 'tree');
+  const child = Number((await output(call, r.id, /child=\d+/)).match(/child=(\d+)/)[1]);
+  await call('stop', r.id, '--no-wait');
+  assert.equal((await call('wait', r.id, '--timeout', '1')).status, 'stopping');
+  assert.throws(() => process.kill(r.pid, 0), { code: 'ESRCH' });
+  assert.doesNotThrow(() => process.kill(child, 0));
+  assert.equal((await call('stop', r.id, '--force')).stop_method, 'forced');
+  if (process.platform === 'linux') {
+    const stat = await fs.readFile('/proc/' + child + '/stat', 'utf8').catch(() => '');
+    assert.ok(!stat || /\) [ZX] /.test(stat));
+  } else {
+    assert.throws(() => process.kill(child, 0), { code: 'ESRCH' });
+  }
+});
+
+test('custom shutdown finishes gracefully only when the service actually exits', async (t) => {
+  const { root, call } = await fixture(t);
+  const worker = {
+    argv: [process.execPath, '-e', "setInterval(()=>{if(require('node:fs').existsSync('drain'))process.exit(0)},100)"],
+    shutdown: { argv: [process.execPath, '-e', "require('node:fs').writeFileSync('drain','yes')"], force_after_ms: 'never' },
+  };
+  await fs.writeFile(path.join(root, 'runfader.json'), JSON.stringify({ services: { worker } }));
+  const [run] = await call('up', 'worker');
+  await call('stop', run.id, '--no-wait');
+  const final = await call('wait', run.id, '--timeout', '5');
+  assert.equal(final.stop_method, 'graceful');
+  assert.equal(final.exit_code, 0);
+});
+
+test('restart restores original environment and cwd across clients, legacy paths resolve to the same store', async (t) => {
+  const { root, env, invoke, call } = await fixture(t);
+  const initial = {
+    ...env,
+    VIRTUAL_ENV: 'original venv',
+    RUNFADER_TEST_CUSTOM: 'original-secret-canary',
+  };
+  delete initial.RUNFADER_TEST_ADDED;
+  const r = await invoke(
+    initial,
+    'run',
+    '--name',
+    'env',
+    '--',
+    process.execPath,
+    '-e',
+    "console.log([process.env.VIRTUAL_ENV,process.env.RUNFADER_TEST_CUSTOM==='original-secret-canary',!!process.env.RUNFADER_TEST_ADDED].join('|'))",
+  );
+  await call('wait', r.id);
+  const result = await invoke(
+    { ...env, VIRTUAL_ENV: 'other', RUNFADER_TEST_ADDED: '1' },
+    '--agent',
+    'restart',
+    r.id,
+  );
+  await call('wait', result.id);
+  assert.equal(
+    (await call('logs', result.id)).text.trim(),
+    'original venv|true|false',
+  );
+  assert.equal(result.cwd, root);
+  assert.equal(result.previous, r.id);
+  if (process.platform === 'win32') {
+    const dir = path.join(await call('location'), result.id);
+    const blob = await fs.readFile(path.join(dir, 'environment.bin'));
+    assert.ok(!blob.includes(Buffer.from('original-secret-canary')));
+    const state = JSON.parse(
+      await fs.readFile(path.join(dir, 'state.json'), 'utf8'),
+    );
+    state.cwd = '\\\\?\\' + root;
+    await fs.writeFile(path.join(dir, 'state.json'), JSON.stringify(state));
+    assert.equal((await call('wait', 'env')).cwd, root);
+  }
+});
+test('MCP remains responsive during wait, plain byte cursors survive split ANSI and rotation', async (t) => {
+  const f = await fixture(t, { RUNFADER_LOG_SEGMENT_BYTES: '4096' });
+  const { call } = f,
+    s = mcp(t, f);
+  await s.init();
+  const runner = await call(
+    'run',
+    '--',
+    process.execPath,
+    '-e',
+    "console.log('ready');setInterval(()=>{},9999)",
+  );
+  const wait = s.tool('wait', { target: runner.id, timeout: 10 });
+  await pause(80);
+  const start = Date.now();
+  await s.request('ping', {});
+  await s.tool('ps', { target: runner.id });
+  assert.ok(Date.now() - start < 2000);
+  await s.tool('stop', { target: runner.id });
+  assert.equal((await wait).status, 'stopped');
+  const text =
+    'z'.repeat(8188) +
+    '\x1b]0;supersensitive title\x07' +
+    'AB\x1b[32mready\x1b[0mC🚀D';
+  const row = await call(
+    'run',
+    '--',
+    process.execPath,
+    '-e',
+    'process.stdout.write(' + JSON.stringify(text) + ')',
+  );
+  await call('wait', row.id);
+  let page = await s.tool('logs', { target: row.id, cursor: 0, max_bytes: 4 });
+  assert.equal(page.cursor, 4096);
+  assert.equal(page.truncated_before, 4096);
+  let cursor = 8188,
+    got = '';
+  do {
+    page = await s.tool('logs', { target: row.id, cursor, max_bytes: 4 });
+    assert.ok(page.next_cursor > cursor);
+    cursor = page.next_cursor;
+    got += page.text;
+  } while (page.more);
+  assert.equal(got, 'ABreadyC🚀D');
+  assert.equal(cursor, Buffer.byteLength(text));
+  assert.match((await call('logs', row.id)).text, /\x1b\[32m/);
+  const dir = path.join(await call('location'), row.id);
+  const segs = (await fs.readdir(dir)).filter(
+    (n) => n === 'output.log' || n.startsWith('segment-'),
+  );
+  assert.equal(segs.length, 2);
+  const bytes = (
+    await Promise.all(
+      segs.map(async (n) => (await fs.stat(path.join(dir, n))).size),
+    )
+  ).reduce((a, b) => a + b);
+  assert.ok(bytes <= 8192);
+});
+test('active name lookup avoids unrelated history and automatic cleanup retains legacy records', async (t) => {
+  const { call } = await fixture(t, { RUNFADER_HISTORY_LIMIT: '0' });
+  const loc = await call('location');
+  const cmd = [process.execPath, '-e', 'console.log("done")'];
+  const old = await call('run', '--name', 'old', '--', ...cmd);
+  await call('wait', old.id);
+  const legacy = await call('run', '--name', 'legacy', '--', ...cmd);
+  await call('wait', legacy.id);
+  await fs.unlink(path.join(loc, legacy.id, 'environment.bin'));
+  await fs.utimes(
+    path.join(loc, 'lookup', 'retention'),
+    new Date(0),
+    new Date(0),
+  );
+  const r = await call(
+    'run',
+    '--name',
+    'indexed',
+    '--',
+    process.execPath,
+    '-e',
+    'setInterval(()=>{},1000)',
+  );
+  assert.ok(!(await call('ps')).some((s) => s.id === old.id));
+  assert.ok((await call('ps')).some((s) => s.id === legacy.id));
+  const history = path.join(loc, legacy.id, 'state.json'),
+    saved = await fs.readFile(history);
+  try {
+    await fs.writeFile(history, 'broken unrelated history');
+    assert.equal((await call('wait', 'indexed', '--timeout', '0')).id, r.id);
+  } finally {
+    await fs.writeFile(history, saved);
+  }
+});
+test('history preview and apply keep live, pinned and recorded group runs', async (t) => {
+  const { root, call } = await fixture(t);
+  const cmd = [process.execPath, '-e', 'console.log(42)'];
+  const first = await call('run', '--name', 'one', '--', ...cmd);
+  await call('wait', first.id);
+  const pinned = await call('run', '--name', 'two', '--', ...cmd);
+  await call('wait', pinned.id);
+  await call('pin', pinned.id);
+  await fs.writeFile(
+    path.join(root, 'runfader.json'),
+    JSON.stringify({ services: { owned: { argv: cmd } } }),
+  );
+  const [owned] = await call('up', 'owned');
+  await call('wait', owned.id);
+  const live = await call(
+    'run',
+    '--',
+    process.execPath,
+    '-e',
+    'setInterval(()=>{},9999)',
+  );
+  assert.deepEqual(await call('prune', '--keep', '0'), [first.id]);
+  assert.equal((await call('wait', 'one')).id, first.id);
+  assert.deepEqual(await call('prune', '--keep', '0', '--apply'), [first.id]);
+  assert.deepEqual(
+    (await call('ps')).map((r) => r.id).sort(),
+    [live.id, pinned.id, owned.id].sort(),
+  );
+  await assert.rejects(call('logs', 'one'), /no run named/);
+});
