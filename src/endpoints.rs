@@ -67,9 +67,9 @@ pub fn ps(
                 row["ports"] = json!(bound);
             }
             if (targeted || run.active())
-                && let Ok(page) = crate::logstore::read(run, None, 8192, true)
+                && let Ok(text) = crate::logstore::bounded_plain_tail(run, 8192)
             {
-                let urls = local_urls(&page.text);
+                let urls = local_urls(&text);
                 if !urls.is_empty() {
                     row["urls"] = json!(urls);
                 }

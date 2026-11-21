@@ -3,6 +3,7 @@ mod endpoints;
 mod environment;
 mod lifecycle;
 mod logstore;
+mod logtools;
 mod maintenance;
 mod mcp;
 mod services;

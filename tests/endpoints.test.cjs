@@ -30,20 +30,20 @@ async function fixture(t) {
     }
     await fs.rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   });
-  async function ps(arguments_) {
+  async function tool(name, arguments_) {
     const proc = spawn(exe, ['--project', root, 'mcp'], { env, windowsHide: true });
     const output = [];
     proc.stdout.setEncoding('utf8').on('data', (text) => output.push(text));
     proc.stdin.end([
       { id: 1, method: 'initialize', params: {} },
-      { id: 2, method: 'tools/call', params: { name: 'ps', arguments: arguments_ } },
+      { id: 2, method: 'tools/call', params: { name, arguments: arguments_ } },
     ].map((request) => JSON.stringify({ jsonrpc: '2.0', ...request })).join('\n') + '\n');
     assert.equal((await once(proc, 'close'))[0], 0);
     const reply = output.join('').trim().split('\n').map(JSON.parse).find((r) => r.id === 2);
     assert.equal(reply.result.isError, false, reply.result.content[0].text);
     return JSON.parse(reply.result.content[0].text);
   }
-  return { root, call, ps };
+  return { root, call, tool, ps: (args) => tool('ps', args) };
 }
 
 async function readyLog(call, id, marker) {
@@ -61,7 +61,7 @@ test('ps distinguishes managed IPv4 and IPv6 listeners from observed log URLs', 
   skip: !supported,
   timeout: 15000,
 }, async (t) => {
-  const { root, call, ps } = await fixture(t);
+  const { root, call, ps, tool } = await fixture(t);
   const outside = net.createServer().listen(0, '127.0.0.1');
   t.after(() => outside.close());
   await once(outside, 'listening');
@@ -111,6 +111,9 @@ test('ps distinguishes managed IPv4 and IPv6 listeners from observed log URLs', 
     'http://localhost:' + other,
   ];
   if (!v6) t.diagnostic('IPv6 loopback unavailable');
+  const waitPort = (port) => tool('wait_for', { target: run.id, port, timeout: 0 });
+  assert.equal((await waitPort(v4)).outcome, 'matched');
+  assert.equal((await waitPort(other)).outcome, 'timeout');
   const [cli] = await call('ps');
   const [mcp] = await ps({ active_only: true });
   for (const row of [cli, await call('ps', 'app'), mcp, await ps({ target: run.id, detail: true })]) {
