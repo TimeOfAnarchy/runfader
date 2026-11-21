@@ -82,6 +82,7 @@ pub struct LogPage {
 #[derive(Clone)]
 pub struct Project {
     pub client: Option<String>,
+    pub lifetime: crate::lifetime::Lifetime,
     pub root: PathBuf,
     pub cwd: PathBuf,
     pub storage: PathBuf,
@@ -193,12 +194,21 @@ impl Project {
             cwd,
             storage,
             client: None,
+            lifetime: Default::default(),
         })
     }
     pub fn exclusive(&self) -> Result<File> {
         let guard = lock_file(&self.storage.join("project.lock"))?;
         guard.lock()?;
         Ok(guard)
+    }
+    pub(crate) fn try_exclusive(&self) -> Result<Option<File>> {
+        let guard = lock_file(&self.storage.join("project.lock"))?;
+        match guard.try_lock() {
+            Ok(()) => Ok(Some(guard)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
     pub(crate) fn read_run(&self, dir: &Path) -> Result<Run> {
         let path = dir.join("state.json");
@@ -310,6 +320,10 @@ impl Project {
                 }
             }
         }
+        let use_lifetime = actor == Actor::Agent && previous.is_none();
+        if use_lifetime {
+            self.lifetime.ensure_connected(self)?;
+        }
         if let Err(e) = self.auto_prune_locked(previous.map(|r| r.id.as_str())) {
             eprintln!("Runfader history maintenance: {e:#}");
         }
@@ -346,6 +360,9 @@ impl Project {
             error: None,
             pinned: previous.is_some_and(|r| r.pinned),
         };
+        if use_lifetime {
+            self.lifetime.save(&dir)?;
+        }
         let previous = run.previous.as_ref().map(|id| self.dir(id)).transpose()?;
         let saved = previous
             .as_deref()
@@ -450,6 +467,7 @@ impl Project {
         result
     }
     fn run_child(&self, dir: &Path, run: &mut Run) -> Result<()> {
+        let lifetime = crate::lifetime::Lifetime::load(dir)?;
         // Keep the name exclusive even if a launching client dies before the
         // supervisor has acknowledged startup and releases the project lock.
         let _name_guard = if let Some(name) = &run.name {
@@ -508,6 +526,7 @@ impl Project {
         let mut child = command
             .spawn()
             .with_context(|| format!("starting {}", run.argv[0]))?;
+        let started = Instant::now();
         run.pid = Some(child.id());
         drop(command);
         let log_dir = dir.to_owned();
@@ -542,6 +561,11 @@ impl Project {
                     run.exit_code = status.code();
                     run.status = if status.success() { "exited" } else { "failed" }.into();
                     break;
+                }
+                if lifetime.expired(self, started)
+                    && lifetime.request_stop(self, dir, run).unwrap_or(false)
+                {
+                    continue;
                 }
                 thread::sleep(POLL);
             }
