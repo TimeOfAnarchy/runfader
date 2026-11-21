@@ -104,10 +104,23 @@ impl Lifetime {
             return Ok(false);
         }
         let stop = dir.join("stop.json");
-        if !stop.exists() && !dir.join("force.json").exists() {
-            write_json(&stop, &Actor::Agent)?;
+        if stop.exists() || dir.join("force.json").exists() {
+            return Ok(false);
         }
+        write_json(&stop, &Actor::Agent)?;
         Ok(true)
+    }
+
+    pub fn retire_claim(&self, project: &Project, run: &Run) -> Result<Option<File>> {
+        let Some(group) = &self.group else {
+            return Ok(None);
+        };
+        let guard = project.exclusive()?;
+        // A concurrent restart or down already owns this generation's receipt.
+        if !project.transitioning(run)? {
+            crate::services::retire_claim(project, group, &run.id)?;
+        }
+        Ok(Some(guard))
     }
 }
 

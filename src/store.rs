@@ -463,10 +463,24 @@ impl Project {
             run.error = Some(format!("{error:#}"));
         }
         run.ended_ms = Some(now());
+        // Keep receipt retirement and final status publication under the same
+        // project guard so restarts observe a consistent generation boundary.
+        let _group_guard = match &result {
+            Ok(Some(lifetime)) if run.status == "stopped" => {
+                match lifetime.retire_claim(self, &run) {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        eprintln!("Runfader lifetime claim cleanup: {err:#}");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         write_json(&dir.join("state.json"), &run)?;
-        result
+        result.map(|_| ())
     }
-    fn run_child(&self, dir: &Path, run: &mut Run) -> Result<()> {
+    fn run_child(&self, dir: &Path, run: &mut Run) -> Result<Option<crate::lifetime::Lifetime>> {
         let lifetime = crate::lifetime::Lifetime::load(dir)?;
         // Keep the name exclusive even if a launching client dies before the
         // supervisor has acknowledged startup and releases the project lock.
@@ -535,6 +549,9 @@ impl Project {
         }));
         run.process_start = crate::lifecycle::identity(child.id()).ok().flatten();
         run.status = "running".into();
+        let mut auto_stopped = false;
+        let mut next_expiry_check = started;
+        let mut reported_expiry_error = false;
         let monitor = (|| -> Result<()> {
             write_json(&dir.join("state.json"), run)?;
             loop {
@@ -562,10 +579,19 @@ impl Project {
                     run.status = if status.success() { "exited" } else { "failed" }.into();
                     break;
                 }
-                if lifetime.expired(self, started)
-                    && lifetime.request_stop(self, dir, run).unwrap_or(false)
-                {
-                    continue;
+                if Instant::now() >= next_expiry_check && lifetime.expired(self, started) {
+                    next_expiry_check = Instant::now() + Duration::from_secs(1);
+                    match lifetime.request_stop(self, dir, run) {
+                        Ok(true) => {
+                            auto_stopped = true;
+                            continue;
+                        }
+                        Err(err) if !reported_expiry_error => {
+                            reported_expiry_error = true;
+                            eprintln!("Runfader lifetime stop request: {err:#}");
+                        }
+                        _ => {}
+                    }
                 }
                 thread::sleep(POLL);
             }
@@ -589,7 +615,8 @@ impl Project {
             pump.join()
                 .map_err(|_| anyhow!("log writer stopped unexpectedly"))??;
         }
-        monitor
+        monitor?;
+        Ok(auto_stopped.then_some(lifetime))
     }
     pub fn pin(&self, target: &str, on: bool) -> Result<Run> {
         let _guard = self.exclusive()?;

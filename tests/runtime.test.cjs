@@ -196,12 +196,36 @@ test('MCP crash uses configured shutdown and respects pins and shared groups', {
   assert.equal(stopped.stopped_by, 'agent');
   assert.equal(await fs.readFile(path.join(root, 'drained'), 'utf8'), 'yes');
   assert.equal((await call('ps', db.id)).status, 'running');
+  assert.ok((await call('groups')).includes('api'));
   assert.equal((await call('ps', pinned.id)).status, 'running');
   await call('unpin', pinned.id);
   await call('down', 'keeper');
   for (const run of [db, pinned]) {
     assert.equal((await call('wait', run.id, '--timeout', '4')).status, 'stopped');
   }
+  assert.deepEqual(await call('groups'), []);
+});
+
+test('repeated scoped group launches release their expired receipts for pruning', { timeout: 12000 }, async (t) => {
+  const f = await fixture(t, lifetimeEnv);
+  const { root, call } = f;
+  const s = mcp(t, f);
+  await s.init();
+  await fs.writeFile(path.join(root, 'runfader.json'), JSON.stringify({ services: {
+    db: { argv: idle },
+    stack: { argv: idle, depends_on: ['db'] },
+  } }));
+  const expired = [];
+  for (let i = 0; i < 2; i++) {
+    const runs = await s.tool('up', { service: 'stack', ttl: 1 });
+    assert.deepEqual(await call('groups'), ['stack']);
+    for (const run of runs) {
+      assert.equal((await call('wait', run.id, '--timeout', '4')).status, 'stopped');
+      expired.push(run.id);
+    }
+    assert.deepEqual(await call('groups'), []);
+  }
+  assert.deepEqual((await call('prune', '--keep', '0')).sort(), expired.sort());
 });
 
 test(
