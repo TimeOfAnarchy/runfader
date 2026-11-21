@@ -1,5 +1,6 @@
 use crate::{
     catalog::{Catalog, Parameters},
+    logtools::{LogArgs, WaitArgs},
     services,
     store::{Actor, Project, Run},
 };
@@ -42,14 +43,37 @@ fn tools() -> Vec<Value> {
     );
     add(
         "logs",
-        "Read plain output, tailing 2048 raw bytes by default. Continue with next_cursor even on an empty page. truncated_before marks expired bytes after rotation.",
-        json!({"target":string,"cursor":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":4,"maximum":65536}}),
+        "Read plain output, tailing 2048 raw bytes by default. In line mode, return up to lines entries (default 30). Use grep or level with context for tracebacks. Continue with next_cursor even on an empty page. truncated_before marks expired bytes after rotation.",
+        json!({
+            "target":string,
+            "cursor":{"type":"integer","minimum":0,"description":"Absolute raw byte position. Omit to tail."},
+            "max_bytes":{"type":"integer","minimum":4,"maximum":65536,"description":"Byte mode only."},
+            "grep":{"type":"string","minLength":1,"maxLength":1024,"description":"Regex over plain lines."},
+            "level":{"type":"string","enum":["error"],"description":"Recognize error markers and tracebacks in text."},
+            "since":{"type":"integer","minimum":0,"description":"Include lines whose first byte was recorded at or after this Unix epoch time in milliseconds. Older runs without ingestion timestamps are excluded."},
+            "lines":{"type":"integer","minimum":1,"maximum":100},
+            "context":{"type":"integer","minimum":0,"maximum":20,"description":"Lines of context per side for grep or level. Defaults to 6 for level and 0 for grep."}
+        }),
         &["target"],
     );
     add(
         "wait",
         "Wait for completion, or return current status after timeout (seconds).",
-        json!({"target":string,"timeout":{"type":"integer","minimum":0,"maximum":120}}),
+        json!({"target":string,"timeout":{"type":"integer","minimum":0,"maximum":crate::logtools::MAX_TIMEOUT}}),
+        &["target"],
+    );
+    add(
+        "wait_for",
+        "Wait for one condition on a run. Returns the matching line, a listening port or exit status. On timeout or early exit, returns a short log tail.",
+        json!({
+            "target":string,
+            "pattern":{"type":"string","minLength":1,"maxLength":1024,"description":"Regex checked against complete new plain lines, including the final line when the run exits."},
+            "cursor":{"type":"integer","minimum":0,"description":"Only with pattern. By default start at the current end. Use 0 to include retained startup output."},
+            "port":{"type":"integer","minimum":1,"maximum":65535,"description":"TCP port listened on by this run's process tree."},
+            "exit":{"type":"boolean","const":true},
+            "timeout":{"type":"integer","minimum":0,"maximum":crate::logtools::MAX_TIMEOUT,"description":"Seconds. Defaults to 15."},
+            "tail_lines":{"type":"integer","minimum":1,"maximum":20,"description":"Maximum log lines to return on failure. Defaults to 8."}
+        }),
         &["target"],
     );
     add(
@@ -76,6 +100,11 @@ fn tools() -> Vec<Value> {
         ("down", "Stop only runs owned exclusively by this group."),
     ] {
         add(name, description, json!({"service":string}), &["service"]);
+    }
+    if let Some(wait_for) = specs.iter_mut().find(|tool| tool["name"] == "wait_for") {
+        wait_for["inputSchema"]["oneOf"] =
+            json!([{"required":["pattern"]},{"required":["port"]},{"required":["exit"]}]);
+        wait_for["inputSchema"]["dependentRequired"] = json!({"cursor":["pattern"]});
     }
     specs
 }
@@ -113,6 +142,11 @@ fn brief(run: &Run) -> Value {
     }
     row
 }
+
+fn port_ready(_project: &Project, _run: &Run, _port: u16) -> bool {
+    false
+}
+
 fn call(project: &Project, name: &str, args: &Value) -> Result<Value> {
     let param = |k: &str| {
         args[k]
@@ -198,12 +232,11 @@ fn call(project: &Project, name: &str, args: &Value) -> Result<Value> {
                 json!(rows)
             }
         }
-        "logs" => json!(project.plain_logs(
-            param("target")?,
-            num("cursor")?,
-            num("max_bytes")?.unwrap_or(2048)
-        )?),
+        "logs" => serde_json::from_value::<LogArgs>(args.clone())?.read(project)?,
         "wait" => brief(&project.wait(param("target")?, num("timeout")?.unwrap_or(15))?),
+        "wait_for" => {
+            json!(serde_json::from_value::<WaitArgs>(args.clone())?.wait(project, port_ready)?)
+        }
         "stop" => {
             let force = args
                 .get("force")
@@ -277,7 +310,8 @@ pub fn serve(mut project: Project) -> Result<()> {
                                     Err((-32602, "Unknown tool"))
                                 } else {
                                     workers.retain(|(_, job)| !job.is_finished());
-                                    let waiting = matches!(name, "wait" | "restart" | "down");
+                                    let waiting =
+                                        matches!(name, "wait" | "wait_for" | "restart" | "down");
                                     if workers.len() >= 32
                                         || (waiting
                                             && workers.iter().filter(|(w, _)| *w).count() >= 16)
