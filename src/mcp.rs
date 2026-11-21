@@ -113,6 +113,9 @@ fn brief(run: &Run) -> Value {
     if let Some(client) = &run.client {
         row["client"] = json!(client);
     }
+    if let Some(lifetime) = &run.lifetime {
+        row["lifetime"] = json!(lifetime);
+    }
     if let Some(err) = &run.error {
         row["error"] = json!(err.chars().take(240).collect::<String>());
     }
