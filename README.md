@@ -8,6 +8,8 @@ Runfader is a local process console for developers and coding agents. The Rust C
 
 Install the VSIX through **Extensions → Install from VSIX…** in VS Code. Open a trusted project folder and select **Runfader** in the Activity Bar. **Run a task…** lists workspace tasks, detected provider tasks, named services and a shell command entry. Pick a task to run it under the native supervisor. **Process map** opens the live graph. Select a node to see who launched it, follow its output, restart it or stop it. The sidebar keeps previous generations and their logs.
 
+The status bar shows active runs and failures across open project folders. Click it to open the run list. A newer run with the same name or an explicit restart clears the older generation from the failure count. When an agent run fails while the project is open, **Open log** in the notification shows that run's output, even after a restart. Opening a project with old failures updates the count silently.
+
 Shell and process tasks support workspace paths, environment overrides and ordinary text or choice inputs. Compound tasks run their dependencies in sequence or parallel and share one tracked run and log. Task recipes are retained locally for restart, including explicit environment values. Tasks that need an interactive terminal, custom execution or a background readiness matcher as a dependency require their original runner. Problem matchers and terminal presentation options belong to VS Code's native runner.
 
 The VSIX contains the native executable. For standalone CLI use, put the companion `runfader.exe` on your PATH or invoke it by its full path. From a project folder in PowerShell, try:

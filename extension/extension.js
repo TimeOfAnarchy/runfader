@@ -6,6 +6,7 @@ const { parameters } = require('./task-catalog');
 const { provide } = require('./catalog-provider');
 const { runLabel, live: isLive } = require('./project-map');
 const { colorLog } = require('./color-log');
+const { runStatus } = require('./run-status');
 const { dashboards } = require('./dashboard');
 const ru = vscode.env.language.startsWith('ru');
 const ui = (en, translated) => (ru ? translated : en);
@@ -24,6 +25,7 @@ function activate(context) {
   const cache = new Map();
   const channel = vscode.window.createOutputChannel('Runfader');
   const colors = colorLog();
+  const status = runStatus(vscode, ui, (item) => showLog(item, { follow: false }), reportError);
   const workspaces = () =>
     (vscode.workspace.workspaceFolders || []).filter(
       (folder) => folder.uri.scheme === 'file',
@@ -175,12 +177,13 @@ function activate(context) {
             watched.set(id, watcher);
           }
         }
-        return [id, await cli(folder, 'ps')];
+        return [folder, await cli(folder, 'ps')];
       }),
     );
     if (closed || seq !== loadSequence) return;
+    status.update(snapshots, cache);
     cache.clear();
-    for (const [id, runs] of snapshots) cache.set(id, runs);
+    for (const [folder, runs] of snapshots) cache.set(folder.uri.toString(), runs);
     changed.fire();
     board.updateAll();
     if (logSession?.followName) {
@@ -190,8 +193,7 @@ function activate(context) {
       if (latest && latest.id !== logSession.id) {
         await showLog(
           { folder: logSession.folder, run: latest },
-          true,
-          logSession.color,
+          { continuing: true, color: logSession.color },
         );
       }
     }
@@ -370,7 +372,7 @@ function activate(context) {
       if (session === logSession && session.dirty) queueLog(session);
     }
   }
-  function showLog(item, continuing = false, color = false) {
+  function showLog(item, { continuing = false, color = false, follow = true } = {}) {
     if (!item?.run) return;
     clearTimeout(logSession?.timer);
     logSession?.unwatch?.();
@@ -383,7 +385,8 @@ function activate(context) {
       folder: item.folder,
       id: item.run.id,
       color,
-      followName: latest?.id === item.run.id ? item.run.name : undefined,
+      follow,
+      followName: follow && latest?.id === item.run.id ? item.run.name : undefined,
     };
     logSession = session;
     // Windows may coalesce write notifications while a service holds its log
@@ -501,7 +504,7 @@ function activate(context) {
     configWatcher.onDidDelete(schedule),
   );
   register('logs', showLog);
-  register('logsColor', (item) => showLog(item, false, true));
+  register('logsColor', (item) => showLog(item, { color: true }));
   register('configure', async () => {
     const folder = await pickFolder();
     if (!folder) return;
@@ -545,7 +548,7 @@ function activate(context) {
         ? await cli(item.folder, 'stop', item.run.id, '--no-wait', ...(command === 'forceStop' ? ['--force'] : []))
         : await cli(item.folder, command, item.run.id);
       await refresh();
-      if (command === 'restart' && logSession?.id === item.run.id)
+      if (command === 'restart' && logSession?.follow && logSession.id === item.run.id)
         await showLog({ folder: item.folder, run });
     });
   }
@@ -601,6 +604,7 @@ function activate(context) {
     changed,
     channel,
     colors,
+    status,
     vscode.workspace.onDidChangeWorkspaceFolders(schedule),
     vscode.workspace.onDidChangeWorkspaceFolders(() =>
       registerSources().catch(reportError),

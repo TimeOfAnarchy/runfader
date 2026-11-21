@@ -1,6 +1,7 @@
 **/*
 !extension.js
 !color-log.js
+!run-status.js
 !task-catalog.js
 !catalog-provider.js
 !project-map.js

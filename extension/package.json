@@ -2,7 +2,7 @@
   "name": "runfader",
   "displayName": "Runfader — Agent Task Console",
   "description": "See and control the local processes started by developers and coding agents.",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "icon": "media/runfader.png",
   "publisher": "timeofanarchy",
   "license": "UNLICENSED",
