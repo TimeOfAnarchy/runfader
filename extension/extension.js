@@ -481,10 +481,23 @@ function activate(context) {
       return vscode.commands.executeCommand('runfader.run', folder);
     if (item) return launchTask(folder, item.entry);
   }
+  async function stopAgentRuns(folder) {
+    const { requested } = await cli(folder, 'stop-agent-runs');
+    const message = requested
+      ? ui(`Agent runs requested to stop: ${requested}`, `Остановка запрошена для задач агентов: ${requested}`)
+      : ui('No unpinned agent runs to stop', 'Нет незакреплённых задач агентов для остановки');
+    vscode.window.setStatusBarMessage(`Runfader · ${folder.name} · ${message}`, 5000);
+    await refresh();
+  }
+  register('stopAgentRuns', async () => {
+    const folder = await pickFolder();
+    if (folder) await stopAgentRuns(folder);
+  });
   const board = dashboards(context, {
     cli,
     runs: (f) => cache.get(f.uri.toString()) || [],
     choose,
+    stopAgentRuns,
     log: showLog,
     refresh,
     report: reportError,

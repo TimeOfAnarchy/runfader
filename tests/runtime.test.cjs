@@ -334,6 +334,42 @@ test('stop delivers a catchable signal, waits for cleanup and bounds an ignored 
   assert.equal((await call('stop', ignore.id)).stop_method, 'forced');
   assert.ok(Date.now() - start >= 550);
 });
+test('stop-agent-runs requests normal shutdown only for unpinned agent generations in this project', { timeout: 20000 }, async (t) => {
+  const { call, root, env } = await fixture(t);
+  const argv = [process.execPath, '-e', 'setInterval(() => {}, 1000)'];
+  await fs.writeFile(path.join(root, 'runfader.json'), JSON.stringify({
+    services: { worker: { argv, shutdown: {
+      argv: [process.execPath, '-e', 'console.log("panic-drain")'], force_after_ms: 'never',
+    } } },
+  }));
+  const [worker] = await call('--agent', 'up', 'worker');
+  const pinned = await call('--agent', 'run', '--name', 'pinned', '--', ...argv);
+  await call('pin', pinned.id);
+  const human = await call('run', '--name', 'manual', '--', ...argv);
+  const agent = await call('--agent', 'run', '--', ...argv);
+  const other = path.join(root, 'another-project');
+  await fs.mkdir(other);
+  const otherCli = (...args) => execute(exe, ['--project', other, '--json', ...args], { env, windowsHide: true });
+  const foreign = JSON.parse((await otherCli('--agent', 'run', '--name', 'worker', '--', ...argv)).stdout);
+  try {
+    await assert.rejects(call('--agent', 'stop-agent-runs'), /only humans/);
+    assert.deepEqual(await call('stop-agent-runs'), { requested: 2 });
+    assert.deepEqual(await call('stop-agent-runs'), { requested: 0 });
+    assert.equal((await call('ps', worker.id)).status, 'stopping');
+    await output(call, worker.id, /panic-drain/);
+    const ended = await call('wait', agent.id);
+    assert.equal(ended.status, 'stopped');
+    assert.equal(ended.stopped_by, 'human');
+    assert.equal((await call('ps', human.id)).status, 'running');
+    const protectedRun = await call('ps', pinned.id);
+    assert.equal(protectedRun.pinned, true);
+    assert.equal(protectedRun.status, 'running');
+    assert.equal(JSON.parse((await otherCli('ps', foreign.id)).stdout).status, 'running');
+  } finally {
+    await otherCli('stop', foreign.id, '--force');
+  }
+});
+
 test('a worker drains once, remains observable and allows escalation during restart', { timeout: 20000 }, async (t) => {
   const f = await fixture(t, { RUNFADER_STOP_GRACE_MS: '80', RUNFADER_DRAIN_CHECK: 'original' });
   const { call, root } = f, server = mcp(t, f);

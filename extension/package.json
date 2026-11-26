@@ -2,7 +2,7 @@
   "name": "runfader",
   "displayName": "Runfader — Agent Task Console",
   "description": "See and control the local processes started by developers and coding agents.",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "icon": "media/runfader.png",
   "publisher": "timeofanarchy",
   "license": "UNLICENSED",
@@ -126,6 +126,12 @@
         "icon": "$(debug-stop)"
       },
       {
+        "command": "runfader.stopAgentRuns",
+        "title": "Stop Agent Runs",
+        "category": "Runfader",
+        "icon": "$(debug-stop)"
+      },
+      {
         "command": "runfader.forceStop",
         "title": "Force Stop Run",
         "category": "Runfader",
@@ -158,6 +164,11 @@
     ],
     "menus": {
       "view/title": [
+        {
+          "command": "runfader.stopAgentRuns",
+          "when": "view == runfader.runs",
+          "group": "navigation@2"
+        },
         {
           "command": "runfader.configure",
           "when": "view == runfader.runs",

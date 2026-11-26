@@ -226,7 +226,7 @@ impl Project {
                 run.error = Some("Supervisor exited without a final status".into());
             }
         }
-        run.pinned = dir.join("pinned").exists();
+        run.pinned = dir.join("pinned").try_exists()?;
         if run.active() && run.status != "stopping" {
             for marker in ["stop.json", "force.json"] {
                 if let Ok(meta) = fs::metadata(dir.join(marker)) {
@@ -659,6 +659,32 @@ impl Project {
     pub fn stop(&self, target: &str, actor: Actor, force: bool) -> Result<Run> {
         let _guard = self.exclusive()?;
         self.stop_locked(self.resolve(target)?, actor, force)
+    }
+    pub fn stop_agent_runs(&self) -> Result<usize> {
+        // Pin, launch and restart take this same lock. Select and mark exact
+        // generations together, then let their supervisors drain independently.
+        let _guard = self.exclusive()?;
+        let mut requested = 0;
+        let mut errors = Vec::new();
+        for run in self.list()? {
+            if run.actor != Actor::Agent
+                || run.pinned
+                || !matches!(run.status.as_str(), "starting" | "running")
+            {
+                continue;
+            }
+            let id = run.id.clone();
+            match self.stop_locked(run, Actor::Human, false) {
+                Ok(_) => requested += 1,
+                Err(e) => errors.push(format!("{id}: {e:#}")),
+            }
+        }
+        ensure!(
+            errors.is_empty(),
+            "Stop requested for {requested} agent runs. Errors: {}",
+            errors.join(", ")
+        );
+        Ok(requested)
     }
     pub(crate) fn stop_locked(&self, mut run: Run, actor: Actor, force: bool) -> Result<Run> {
         run.allow_control(actor)?;

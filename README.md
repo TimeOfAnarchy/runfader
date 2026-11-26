@@ -10,6 +10,8 @@ Install the VSIX through **Extensions → Install from VSIX…** in VS Code. Ope
 
 The status bar shows active runs and failures across open project folders. Click it to open the run list. A newer run with the same name or an explicit restart clears the older generation from the failure count. When an agent run fails while the project is open, **Open log** in the notification shows that run's output, even after a restart. Opening a project with old failures updates the count silently.
 
+**Stop Agent Runs** in the process map or the sidebar toolbar requests shutdown for every unpinned agent run in the selected project, including agents' group members. Each supervisor follows the run's configured shutdown policy. Pinned runs and runs launched by a developer keep running. The CLI equivalent is `runfader stop-agent-runs`.
+
 Shell and process tasks support workspace paths, environment overrides and ordinary text or choice inputs. Compound tasks run their dependencies in sequence or parallel and share one tracked run and log. Task recipes are retained locally for restart, including explicit environment values. Tasks that need an interactive terminal, custom execution or a background readiness matcher as a dependency require their original runner. Problem matchers and terminal presentation options belong to VS Code's native runner.
 
 The VSIX contains the native executable. For standalone CLI use, put the companion `runfader.exe` on your PATH or invoke it by its full path. From a project folder in PowerShell, try:

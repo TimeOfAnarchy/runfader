@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const { randomBytes } = require("node:crypto");
 const { projectConfig, buildGraph } = require("./project-map");
 
-function dashboards(context, { cli, runs, choose, log, refresh, report }) {
+function dashboards(context, { cli, runs, choose, stopAgentRuns, log, refresh, report }) {
   const open = new Map();
   async function update(entry) {
     const epoch = ++entry.epoch;
@@ -64,6 +64,7 @@ function dashboards(context, { cli, runs, choose, log, refresh, report }) {
       try {
         if (msg?.type === "ready") return await update(entry);
         if (msg?.type === "pick") return await choose(folder);
+        if (msg?.type === "stopAgentRuns") return await stopAgentRuns(folder);
         const n = entry.graph?.nodes.find((n) => n.id === msg?.id);
         if (!n || msg.type !== "action") return;
         if (msg.action === "start" && n.kind !== "run")

@@ -94,6 +94,8 @@ enum Action {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Request normal shutdown for every active, unpinned agent run in this project.
+    StopAgentRuns,
     /// Start a new generation using the original arguments and directory.
     Restart { target: String },
     /// Reserve a run for human control.
@@ -184,6 +186,15 @@ fn execute() -> Result<()> {
             } else {
                 project.wait_for_stop(run)?
             })
+        }
+        Action::StopAgentRuns => {
+            anyhow::ensure!(!cli.agent, "only humans can stop all agent runs");
+            let requested = project.stop_agent_runs()?;
+            if !cli.json {
+                println!("Agent runs requested to stop: {requested}");
+                return Ok(());
+            }
+            json!({ "requested": requested })
         }
         Action::Restart { target } => json!(project.restart(&target, actor)?),
         Action::Pin { target } => {

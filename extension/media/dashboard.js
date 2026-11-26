@@ -4,6 +4,7 @@ const host = acquireVsCodeApi(),
 const ru = document.documentElement.lang === "ru";
 const words = {
   pick: ["Run a task…", "Запустить задачу…"],
+  stopAgents: ["Stop agent runs", "Остановить задачи агентов"],
   map: ["Process map", "Карта процессов"],
   topology: ["Dependencies", "Зависимости"],
   launch: ["Launch dependency", "Зависимость запуска"],
@@ -72,6 +73,7 @@ function save() {
   host.setState({ selected, runtime: by("runtime").checked });
 }
 by("pick").onclick = () => host.postMessage({ type: "pick" });
+by("stop-agent-runs").onclick = () => host.postMessage({ type: "stopAgentRuns" });
 by("runtime").onchange = () => {
   save();
   draw();

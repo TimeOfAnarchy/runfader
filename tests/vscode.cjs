@@ -203,6 +203,7 @@ exports.run = async () => {
         panel?.webview.html.includes('runfader') ||
           panel?.webview.html.includes('Runfader'),
       );
+      assert.ok(panel.webview.html.includes('id="stop-agent-runs"'));
       panel.dispose();
       const activeProbe = await eventually(() => find(probe.id, 'Active'));
       await vscode.commands.executeCommand('runfader.stop', activeProbe);
@@ -244,8 +245,9 @@ exports.run = async () => {
     await eventually(() => find(task.id, 'History'));
     const next = await eventually(() => find(newer.id, 'Active'));
     await eventually(() => logged(newer.pid));
-    await vscode.commands.executeCommand('runfader.stop', next);
+    await vscode.commands.executeCommand('runfader.stopAgentRuns');
     await eventually(() => find(newer.id, 'History'));
+    assert.equal((await cli('ps', newer.id)).stopped_by, 'human');
     const { sgrFilter } = require(path.join(ext.extensionPath, 'color-log.js'));
     const ansi = sgrFilter();
     assert.equal(
