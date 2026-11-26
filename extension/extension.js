@@ -308,6 +308,7 @@ function activate(context) {
         r.argv.join(' '),
         r.cwd,
         r.id,
+        r.reserved_ports?.length && ui('Reserved TCP ports · ', 'Заявленные TCP-порты · ') + r.reserved_ports.join(', '),
         ui('Started ', 'Запущен ') + new Date(r.created_ms).toLocaleString(),
         r.ended_ms != null && ui('Ended ', 'Завершён ') + new Date(r.ended_ms).toLocaleString(),
         exit,

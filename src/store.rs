@@ -1,4 +1,5 @@
 use crate::lease::Control;
+use crate::port_claims::{self, Ports};
 use crate::shutdown::{Shutdown, StopContext};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use process_wrap::std::CommandWrap;
@@ -37,6 +38,8 @@ pub struct Run {
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Ports::is_empty")]
+    pub reserved_ports: Ports,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<crate::lifetime::LifetimeInfo>,
     pub created_ms: u64,
@@ -92,6 +95,7 @@ pub struct Project {
     pub owner: Option<String>,
     pub reason: Option<String>,
     pub override_lease: bool,
+    pub ports: Ports,
     pub lifetime: crate::lifetime::Lifetime,
     pub root: PathBuf,
     pub cwd: PathBuf,
@@ -218,6 +222,7 @@ impl Project {
             owner: None,
             reason: None,
             override_lease: false,
+            ports: Ports::new(),
             lifetime: Default::default(),
         })
     }
@@ -331,6 +336,7 @@ impl Project {
                     self.check_available(&existing)?;
                 }
                 if existing.active() {
+                    port_claims::check_reuse(&existing, &self.ports)?;
                     ensure!(
                         existing.argv == argv
                             && existing.cwd == crate::lifecycle::display_path(&cwd),
@@ -344,6 +350,8 @@ impl Project {
                 }
             }
         }
+        let ports = previous.map_or(&self.ports, |r| &r.reserved_ports);
+        port_claims::acquire(self, ports, false)?;
         let use_lifetime = actor == Actor::Agent && previous.is_none() && self.lifetime.enabled();
         if use_lifetime {
             self.lifetime.ensure_connected(self)?;
@@ -370,6 +378,7 @@ impl Project {
             client: self.client.clone(),
             owner: self.owner.clone(),
             reason: self.reason.clone(),
+            reserved_ports: ports.clone(),
             lifetime: if use_lifetime {
                 self.lifetime.info()
             } else {
@@ -512,6 +521,7 @@ impl Project {
         result.map(|_| ())
     }
     fn run_child(&self, dir: &Path, run: &mut Run) -> Result<Option<crate::lifetime::Lifetime>> {
+        let _port_claims = port_claims::acquire(self, &run.reserved_ports, true)?;
         let lifetime = crate::lifetime::Lifetime::load(dir)?;
         // Keep the name exclusive even if a launching client dies before the
         // supervisor has acknowledged startup and releases the project lock.

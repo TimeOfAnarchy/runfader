@@ -78,16 +78,24 @@ An optional `runfader.json` defines named commands and groups. Choose **Runfader
 ~~~json
 {
   "services": {
-    "api": { "argv": ["node", "api.js"], "ready_tcp": 3000 },
+    "api": { "argv": ["node", "api.js"], "ports": [3000], "ready_tcp": 3000 },
     "worker": { "argv": ["node", "worker.js"], "depends_on": ["api"] },
     "dev": { "depends_on": ["worker"] }
   }
 }
 ~~~
 
-`runfader plan dev` prints dependency order without starting services. `up dev` starts missing commands and reuses matching active runs. A service can set `cwd` relative to the project. The optional TCP check waits up to ten seconds for a listener on loopback. It measures port availability and does not identify the owner of a socket. Without a probe, dependents proceed when the executable has started.
+`runfader plan dev` prints dependency order without starting services. `up dev` starts missing commands and reuses matching active runs. A service can set `cwd` relative to the project. The optional `ready_tcp` check waits up to ten seconds for a listener on IPv4 loopback. When the service reserves that port, Windows and Linux also verify that its process tree owns the listener. Without a probe, dependents proceed when the executable has started.
 
 `down dev` stops exclusively owned runs in reverse order. It keeps independently launched runs and services shared with another active group. An explicit restart transfers group ownership to the new generation. If startup fails partway, inspect the recorded runs and use `down` to stop the part that started.
+
+### Reserving TCP ports
+
+Declare the port numbers a process will bind in its service's `ports` array. For a one-off preview, use `runfader run --name preview --port 3000 -- npm run dev` or pass `"ports": [3000]` to MCP `run`, `run_task` or `up`. A group declares ports on its individual processes. Configure the underlying application to listen on the same ports.
+
+Runfader checks for existing IPv4 and IPv6 listeners before launch. Concurrent runs sharing a Runfader state directory compete for the same reservation, including runs in different workspaces. The supervisor holds the reservation through shutdown, even while the application has yet to bind. Restarts use the original port declaration. External programs can still take a free port after the check.
+
+In `ps`, `reserved_ports` shows the run's declaration and `ports` shows its observed listeners. Use `wait_for` with `port` to verify that a process has started listening. To change the ports of an existing service, edit its declaration, stop it, then launch it again with `up`.
 
 ## Process map
 

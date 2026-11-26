@@ -8,6 +8,7 @@ mod logstore;
 mod logtools;
 mod maintenance;
 mod mcp;
+mod port_claims;
 mod services;
 mod shutdown;
 mod store;
@@ -54,6 +55,9 @@ enum Action {
     Run {
         #[arg(long)]
         name: Option<String>,
+        /// Reserve a local TCP port for this run. Repeat for multiple ports.
+        #[arg(long = "port")]
+        ports: Vec<std::num::NonZeroU16>,
         /// Stop this agent launch after this many seconds.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         ttl: Option<u64>,
@@ -80,6 +84,9 @@ enum Action {
     /// Start a shared catalog task by its exact name.
     RunTask {
         name: String,
+        /// Reserve a local TCP port for the selected task.
+        #[arg(long = "port")]
+        ports: Vec<std::num::NonZeroU16>,
         #[arg(long)]
         params_stdin: bool,
     },
@@ -122,7 +129,12 @@ enum Action {
         timeout: u64,
     },
     /// Start a service and its dependencies from runfader.json.
-    Up { service: String },
+    Up {
+        service: String,
+        /// Reserve a local TCP port for this service.
+        #[arg(long = "port")]
+        ports: Vec<std::num::NonZeroU16>,
+    },
     /// Preview dependency order without starting processes.
     Plan { service: String },
     /// List recorded groups that can be stopped.
@@ -230,7 +242,12 @@ fn execute() -> Result<()> {
         Action::ListTasks { query } => {
             catalog::Catalog::load(&project)?.list(&project, &query, 0, usize::MAX)
         }
-        Action::RunTask { name, params_stdin } => {
+        Action::RunTask {
+            name,
+            params_stdin,
+            ports,
+        } => {
+            project.ports = ports.into_iter().collect();
             let params = if params_stdin {
                 serde_json::from_reader(io::stdin().lock())?
             } else {
@@ -240,7 +257,13 @@ fn execute() -> Result<()> {
         }
         Action::Task { name } => json!(task::launch(&project, name, actor)?),
         Action::ExecuteTask { digest } => std::process::exit(task::execute(&project, &digest)?),
-        Action::Run { name, ttl, argv } => {
+        Action::Run {
+            name,
+            ttl,
+            ports,
+            argv,
+        } => {
+            project.ports = ports.into_iter().collect();
             anyhow::ensure!(ttl.is_none() || cli.agent, "--ttl requires --agent");
             project.lifetime = lifetime::Lifetime::new(ttl, None)?;
             json!(project.launch(name, argv, project.cwd.clone(), actor)?)
@@ -275,7 +298,10 @@ fn execute() -> Result<()> {
             anyhow::ensure!(!cli.agent, "only humans can unpin runs");
             json!(project.pin(&target, false)?)
         }
-        Action::Up { service } => json!(services::up(&project, &service, actor)?),
+        Action::Up { service, ports } => {
+            project.ports = ports.into_iter().collect();
+            json!(services::up(&project, &service, actor)?)
+        }
         Action::Plan { service } => json!(services::plan(&project, &service)?),
         Action::Groups => json!(services::groups(&project)?),
         Action::Down { service } => json!(services::down(&project, &service, actor)?),
@@ -355,6 +381,16 @@ fn print_result(value: &Value) -> Result<()> {
         }
         if let Some(reason) = value["reason"].as_str() {
             println!("  Reason  {reason}");
+        }
+        if let Some(ports) = value["reserved_ports"].as_array() {
+            println!(
+                "  TCP reserved   {}",
+                ports
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
         if let Some(ports) = value["ports"].as_array() {
             let ports = ports.iter().map(Value::to_string).collect::<Vec<_>>();

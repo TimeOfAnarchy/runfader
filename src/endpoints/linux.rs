@@ -64,11 +64,16 @@ impl Anchor {
     }
 }
 
-fn tcp_ports() -> HashMap<u64, u16> {
-    let mut sockets = HashMap::new();
+pub(super) fn listeners(mut visit: impl FnMut(u64, u16)) -> std::io::Result<()> {
     for path in ["/proc/self/net/tcp", "/proc/self/net/tcp6"] {
-        let Ok(file) = File::open(path) else { continue };
-        for line in BufReader::new(file).lines().map_while(Result::ok).skip(1) {
+        let file = match File::open(path) {
+            Err(e) if path.ends_with("tcp6") && e.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            result => result?,
+        };
+        for line in BufReader::new(file).lines().skip(1) {
+            let line = line?;
             let mut fields = line.split_whitespace();
             let Some(local) = fields.nth(1) else { continue };
             // Linux TCP_LISTEN is state 0A. Inodes tie rows to a process's open FDs.
@@ -79,11 +84,11 @@ fn tcp_ports() -> HashMap<u64, u16> {
                 && let Ok(port) = u16::from_str_radix(port, 16)
                 && let Some(inode) = fields.nth(5).and_then(|field| field.parse().ok())
             {
-                sockets.insert(inode, port);
+                visit(inode, port);
             }
         }
     }
-    sockets
+    Ok(())
 }
 
 fn socket_inode(fd: PathBuf) -> Option<u64> {
@@ -117,7 +122,10 @@ pub(super) fn ports(project: &Project, runs: &[Run]) -> Ports {
     if groups.is_empty() {
         return found;
     }
-    let listeners = tcp_ports();
+    let mut listeners = HashMap::new();
+    let _ = self::listeners(|inode, port| {
+        listeners.insert(inode, port);
+    });
     if listeners.is_empty() {
         return found;
     }

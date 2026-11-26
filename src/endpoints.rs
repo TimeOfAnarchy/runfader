@@ -16,6 +16,49 @@ use windows::ports;
 
 type Ports = HashMap<usize, BTreeSet<u16>>;
 
+pub fn check_free(requested: &crate::port_claims::Ports) -> anyhow::Result<()> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        #[cfg(target_os = "linux")]
+        use linux::listeners;
+        #[cfg(windows)]
+        use windows::listeners;
+        let mut busy = None;
+        listeners(|_, port| {
+            if let Some(p) = std::num::NonZeroU16::new(port)
+                && requested.contains(&p)
+            {
+                busy = Some(p);
+            }
+        })?;
+        if let Some(port) = busy {
+            anyhow::bail!("TCP port {port} already has a listener");
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    for port in requested {
+        use anyhow::Context;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
+        for addr in [
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        ] {
+            match TcpListener::bind((addr, port.get())) {
+                Err(e)
+                    if addr.is_ipv6()
+                        && matches!(
+                            e.raw_os_error(),
+                            Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL)
+                        ) => {}
+                result => {
+                    result.with_context(|| format!("TCP port {port} is unavailable"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 const SCOPE_FILE: &str = "socket-scope.json";
 

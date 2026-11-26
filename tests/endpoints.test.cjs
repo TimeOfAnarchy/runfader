@@ -17,11 +17,12 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'Runfader endpoints '));
   const env = { ...process.env, RUNFADER_STATE_DIR: path.join(root, 'state') };
-  const call = async (...args) => JSON.parse((await execute(
+  const callIn = async (workspace, ...args) => JSON.parse((await execute(
     exe,
-    ['--project', root, '--json', ...args],
+    ['--project', workspace, '--json', ...args],
     { env, windowsHide: true },
   )).stdout);
+  const call = (...args) => callIn(root, ...args);
   t.after(async () => {
     for (const run of await call('ps')) {
       if (['starting', 'running', 'stopping'].includes(run.status)) {
@@ -43,8 +44,157 @@ async function fixture(t) {
     assert.equal(reply.result.isError, false, reply.result.content[0].text);
     return JSON.parse(reply.result.content[0].text);
   }
-  return { root, call, tool, ps: (args) => tool('ps', args) };
+  return { root, call, callIn, tool, ps: (args) => tool('ps', args) };
 }
+
+async function listen(host = '127.0.0.1') {
+  const server = net.createServer().listen(0, host);
+  await once(server, 'listening');
+  return server;
+}
+const close = (server) => new Promise(resolve => server.close(resolve));
+const idle = [process.execPath, '-e', 'setInterval(()=>{}, 1000)'];
+
+test('port declarations detect existing IPv4 and IPv6 listeners before spawning', async (t) => {
+  const { call, tool } = await fixture(t);
+  for (const host of ['127.0.0.1', '::1']) {
+    let server;
+    try { server = await listen(host); } catch (e) {
+      if (host === '::1' && ['EAFNOSUPPORT', 'EADDRNOTAVAIL'].includes(e.code)) continue;
+      throw e;
+    }
+    try {
+      const port = server.address().port;
+      await assert.rejects(tool('run', { argv: idle, ports: [port] }), new RegExp('TCP port ' + port));
+    } finally { await close(server); }
+  }
+  for (const ports of [[0], [65536], [-1], ['3000'], [1.25], null]) {
+    await assert.rejects(tool('run', { argv: idle, ports }), /invalid TCP ports/);
+  }
+  assert.deepEqual(await call('ps'), []);
+});
+
+test('one of two workspaces reserves a port before listening and releases it on exit', async (t) => {
+  const { root, callIn } = await fixture(t);
+  const other = path.join(root, 'other');
+  await fs.mkdir(other);
+  const workspaces = [root, other];
+  const server = await listen();
+  const port = server.address().port;
+  await close(server);
+  const launch = workspace => callIn(workspace, 'run', '--name', 'preview', '--port', String(port), '--', ...idle);
+  try {
+    const results = await Promise.allSettled(workspaces.map(launch));
+    const index = results.findIndex(r => r.status === 'fulfilled');
+    assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+    assert.match(results[1 - index].reason.message, new RegExp('TCP port ' + port));
+    const run = results[index].value;
+    const winner = (...args) => callIn(workspaces[index], ...args);
+    const loser = workspaces[1 - index];
+    const status = await winner('ps', run.id);
+    assert.deepEqual(status.reserved_ports, [port]);
+    assert.equal(status.ports, undefined);
+    assert.equal((await launch(workspaces[index])).id, run.id);
+    const next = await winner('restart', run.id);
+    assert.deepEqual(next.reserved_ports, [port]);
+    await assert.rejects(launch(loser), /reserved by/);
+    await winner('stop', next.id, '--force');
+    assert.deepEqual((await launch(loser)).reserved_ports, [port]);
+  } finally {
+    for (const run of await callIn(other, 'ps')) {
+      if (['starting', 'running', 'stopping'].includes(run.status)) await callIn(other, 'stop', run.id, '--force');
+    }
+  }
+});
+
+test('catalog and groups check all declarations before starting dependencies', async (t) => {
+  const { root, call, tool } = await fixture(t);
+  const server = await listen();
+  const port = server.address().port;
+  const services = { dep: { argv: idle }, api: { argv: idle, ports: [port], depends_on: ['dep'] } };
+  const save = () => fs.writeFile(path.join(root, 'runfader.json'), JSON.stringify({ services }));
+  try {
+    await save();
+    await assert.rejects(tool('run_task', { name: 'api' }), /already has a listener|unavailable/);
+    services.dep.ports = [port];
+    await save();
+    await assert.rejects(call('plan', 'api'), /declared by both/);
+    assert.deepEqual(await call('ps'), []);
+  } finally { await close(server); }
+  delete services.dep.ports;
+  services.api.argv = [process.execPath, '-e', "require('net').createServer().listen(" + port + ", '127.0.0.1')"];
+  services.api.ready_tcp = port;
+  await save();
+  const { runs: [dep, api] } = await tool('run_task', { name: 'api', ports: [port, port] });
+  assert.equal(dep.reserved_ports, undefined);
+  assert.deepEqual(api.reserved_ports, [port]);
+  assert.deepEqual((await tool('ps', { target: api.id })).ports, [port]);
+  await assert.rejects(tool('run_task', { name: 'dep', ports: [port] }), /already running without a reservation/);
+  assert.equal((await tool('up', { service: 'api' }))[1].id, api.id);
+});
+
+test('concurrent MCP sessions hold the entire port set through drain and release on failure', async (t) => {
+  const { root, call, tool } = await fixture(t);
+  const sockets = await Promise.all([listen(), listen()]);
+  const [low, high] = sockets.map(s => s.address().port).sort((a, b) => a - b);
+  await Promise.all(sockets.map(close));
+  const request = name => tool('run', { name, argv: idle, ports: [high] });
+  const competing = await Promise.allSettled([request('one'), request('two')]);
+  assert.equal(competing.filter(r => r.status === 'fulfilled').length, 1);
+  const winner = competing.find(r => r.status === 'fulfilled').value;
+  assert.match(competing.find(r => r.status === 'rejected').reason.message, new RegExp(winner.id));
+  await assert.rejects(tool('run', { argv: idle, ports: [low, high] }), /reserved by/);
+  await fs.mkdir(path.join(root, '.vscode'));
+  await fs.writeFile(path.join(root, '.vscode', 'tasks.json'), JSON.stringify({ tasks: [
+    { label: 'smoke', type: 'process', command: process.execPath, args: ['-e', 'process.exit(0)'] },
+  ] }));
+  const { runs: [quick] } = await call('run-task', 'smoke', '--port', String(low));
+  assert.equal((await call('wait', quick.id)).status, 'exited');
+  await call('stop', winner.id, '--force');
+  await assert.rejects(call('run', '--port', String(high), '--', 'runfader-nonexistent-test-executable'), /starting/);
+
+  const service = { argv: idle, ports: [low, high], shutdown: { argv: [process.execPath, '-e', '0'], force_after_ms: 'never' } };
+  await fs.writeFile(path.join(root, 'runfader.json'), JSON.stringify({ services: { drain: service } }));
+  const [run] = await call('up', 'drain');
+  assert.deepEqual(run.reserved_ports, [low, high]);
+  await call('stop', run.id, '--no-wait');
+  assert.equal((await call('ps', run.id)).status, 'stopping');
+  await assert.rejects(request('retry'), /reserved by drain/);
+  await call('stop', run.id, '--force');
+  assert.deepEqual((await tool('run', { argv: idle, ports: [high, low] })).reserved_ports, [low, high]);
+});
+
+test('an external listener appearing after launch cannot satisfy declared service readiness', {
+  skip: !supported, timeout: 15000,
+}, async (t) => {
+  const { root, call } = await fixture(t);
+  const probe = await listen();
+  const port = probe.address().port;
+  await close(probe);
+  const argv = [process.execPath, '-e', `
+    const fs = require('fs');
+    fs.writeFileSync('started', '');
+    const timer = setInterval(() => { if (fs.existsSync('finish')) clearInterval(timer) }, 20);
+  `];
+  await fs.writeFile(path.join(root, 'runfader.json'), JSON.stringify({ services: {
+    api: { argv, ports: [port], ready_tcp: port },
+  } }));
+  const outcome = call('up', 'api').then(() => 'ready', err => err.message);
+  // Observe the actual health probe before letting the service exit.
+  const external = net.createServer(socket => { socket.end(); });
+  try {
+    for (let i = 0; i < 100 && !await fs.stat(path.join(root, 'started')).catch(() => false); i++) await pause(25);
+    await fs.access(path.join(root, 'started'));
+    const connection = once(external, 'connection', { signal: AbortSignal.timeout(4000) });
+    external.listen(port, '127.0.0.1');
+    await connection;
+    await fs.writeFile(path.join(root, 'finish'), '');
+    assert.match(await outcome, /exited before readiness/);
+  } finally {
+    if (external.listening) await close(external);
+    await fs.writeFile(path.join(root, 'finish'), '');
+  }
+});
 
 async function readyLog(call, id, marker) {
   const end = Date.now() + 5000;

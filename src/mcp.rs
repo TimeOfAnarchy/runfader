@@ -17,6 +17,7 @@ fn tools() -> Vec<Value> {
     let reason = json!({"type":"string","minLength":1,"maxLength":crate::store::MAX_REASON,"description":"One short line explaining this launch or control action, shown to the developer."});
     let override_lease = json!({"type":"boolean","description":"Explicitly override another agent session's lease. Requires reason; human pins still apply."});
     let ttl = json!({"type":"integer","minimum":1,"description":"Stop a newly launched run after this many seconds."});
+    let ports = json!({"type":"array","items":{"type":"integer","minimum":1,"maximum":65535},"description":"Local TCP ports this process will listen on. Runfader checks for conflicts before launch and reserves them until exit."});
     let stop_with_session = json!({"type":"boolean","description":"Stop a newly launched run when this MCP connection ends."});
     let mut specs = Vec::new();
     let mut add = |name: &str, description: &str, properties: Value, required: &[&str]| {
@@ -31,18 +32,18 @@ fn tools() -> Vec<Value> {
     add(
         "run_task",
         "Launch a task from list_tasks by its exact name. Reuses matching active services. Returns run IDs for logs and wait.",
-        json!({"name":string,"inputs":{"type":"object","additionalProperties":{"type":"string"}},"file":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session}),
+        json!({"name":string,"inputs":{"type":"object","additionalProperties":{"type":"string"}},"file":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session,"ports":ports}),
         &["name"],
     );
     add(
         "run",
         "Launch a background executable with literal arguments. An active matching name is reused.",
-        json!({"name":string,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session}),
+        json!({"name":string,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session,"ports":ports}),
         &["argv"],
     );
     add(
         "ps",
-        "Find a run by name or ID, or list recent runs newest first (20 per page by default). ports are observed listening TCP ports. urls are local HTTP(S) origins from logs. Set detail for full command and paths.",
+        "Find a run by name or ID, or list recent runs newest first (20 per page by default). ports are observed TCP listeners; reserved_ports are declared by the run. urls are local HTTP(S) origins from logs. Set detail for full command and paths.",
         json!({"target":string,"detail":{"type":"boolean"},"active_only":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0}}),
         &[],
     );
@@ -106,7 +107,7 @@ fn tools() -> Vec<Value> {
     add(
         "up",
         "Start a configured service or group and its dependencies.",
-        json!({"service":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session}),
+        json!({"service":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session,"ports":ports}),
         &["service"],
     );
     add(
@@ -155,6 +156,9 @@ fn brief(run: &Run) -> Value {
     if let Some(owner) = &run.owner {
         row["owner"] = json!(owner);
     }
+    if !run.reserved_ports.is_empty() {
+        row["reserved_ports"] = json!(run.reserved_ports);
+    }
     if let Some(reason) = &run.reason {
         row["reason"] = json!(reason);
     }
@@ -197,6 +201,9 @@ fn launch_options(
     project.reason = reason(args)?;
     let mut args = args.clone();
     let fields = args.as_object_mut().context("expected launch arguments")?;
+    if let Some(ports) = fields.remove("ports") {
+        project.ports = serde_json::from_value(ports).context("invalid TCP ports")?;
+    }
     fields.remove("reason");
     let ttl = fields
         .remove("ttl")

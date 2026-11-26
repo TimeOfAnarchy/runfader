@@ -1,14 +1,14 @@
 use super::{Ports, Project, Run, Scope};
 use crate::windows_job::{self, LiveProcess};
 use ::windows::Win32::{
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_SUPPORTED, ERROR_SUCCESS},
     NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
         TCP_TABLE_OWNER_PID_LISTENER,
     },
     Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6},
 };
-use std::{collections::HashMap, mem};
+use std::{collections::HashMap, io, mem};
 
 fn live_owner(pid: u32, start: u64) -> Option<LiveProcess> {
     let process = LiveProcess::open(pid).ok()??;
@@ -42,6 +42,24 @@ pub(super) fn ports(project: &Project, runs: &[Run]) -> Ports {
     if owners.is_empty() {
         return found;
     }
+    let _ = listeners(|pid, port| {
+        if let Some(runs) = owners.get(&pid) {
+            for (row, process) in runs {
+                if process.alive().unwrap_or(false) {
+                    found.entry(*row).or_default().insert(port);
+                }
+            }
+        }
+    });
+    found.retain(|row, _| {
+        supervisors
+            .get(row)
+            .is_none_or(|supervisor| supervisor.alive().unwrap_or(false))
+    });
+    found
+}
+
+pub(super) fn listeners(mut visit: impl FnMut(u32, u16)) -> io::Result<()> {
     const WORD: usize = mem::size_of::<u32>();
     for (family, stride, owner, local_port) in [
         (
@@ -57,34 +75,25 @@ pub(super) fn ports(project: &Project, runs: &[Run]) -> Ports {
             mem::offset_of!(MIB_TCP6ROW_OWNER_PID, dwLocalPort) / WORD,
         ),
     ] {
-        let Some(table) = tcp_table(family) else {
-            continue;
+        let table = match tcp_table(family) {
+            Err(e)
+                if family == AF_INET6 && e.raw_os_error() == Some(ERROR_NOT_SUPPORTED.0 as i32) =>
+            {
+                continue;
+            }
+            result => result?,
         };
         let [count, rows @ ..] = table.as_slice() else {
             continue;
         };
         for entry in rows.chunks_exact(stride).take(*count as usize) {
-            if let Some(runs) = owners.get(&entry[owner]) {
-                let port = u16::from_be(entry[local_port] as u16);
-                for (row, process) in runs {
-                    // Discard a PID if its original live process exited while
-                    // taking the TCP snapshot.
-                    if process.alive().unwrap_or(false) {
-                        found.entry(*row).or_default().insert(port);
-                    }
-                }
-            }
+            visit(entry[owner], u16::from_be(entry[local_port] as u16));
         }
     }
-    found.retain(|row, _| {
-        supervisors
-            .get(row)
-            .is_none_or(|supervisor| supervisor.alive().unwrap_or(false))
-    });
-    found
+    Ok(())
 }
 
-fn tcp_table(family: ADDRESS_FAMILY) -> Option<Vec<u32>> {
+fn tcp_table(family: ADDRESS_FAMILY) -> io::Result<Vec<u32>> {
     const WORD: usize = mem::size_of::<u32>();
     let mut size = 16 * 1024;
     // The list can grow between the size response and the following call.
@@ -101,11 +110,13 @@ fn tcp_table(family: ADDRESS_FAMILY) -> Option<Vec<u32>> {
             )
         };
         if status == ERROR_SUCCESS.0 {
-            return Some(buffer);
+            return Ok(buffer);
         }
         if status != ERROR_INSUFFICIENT_BUFFER.0 || size > 64 * 1024 * 1024 {
-            break;
+            return Err(io::Error::from_raw_os_error(status as i32));
         }
     }
-    None
+    Err(io::Error::other(
+        "TCP listener table changed during inspection",
+    ))
 }

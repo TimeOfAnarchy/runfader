@@ -1,3 +1,4 @@
+use crate::port_claims::{self, Ports};
 use crate::shutdown::Shutdown;
 use crate::store::{Actor, Project, Run, check_name, lock_file, write_json};
 use anyhow::{Context, Result, bail, ensure};
@@ -27,6 +28,8 @@ struct Service {
     #[serde(default)]
     cwd: PathBuf,
     ready_tcp: Option<u16>,
+    #[serde(default)]
+    ports: Ports,
     shutdown: Option<Shutdown>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -186,6 +189,19 @@ pub fn plan(project: &Project, name: &str) -> Result<Vec<String>> {
 fn order(m: &Manifest, name: &str) -> Result<Vec<String>> {
     let mut order = Vec::new();
     visit(name, m, &mut BTreeSet::new(), &mut order)?;
+    let mut owners = BTreeMap::new();
+    for key in &order {
+        let service = &m.services[key];
+        for port in &service.ports {
+            ensure!(
+                !service.argv.is_empty(),
+                "declare TCP port {port} on a process, not group {key}"
+            );
+            if let Some(other) = owners.insert(port, key) {
+                bail!("TCP port {port} is declared by both {other} and {key}");
+            }
+        }
+    }
     Ok(order)
 }
 pub fn up(project: &Project, name: &str, actor: Actor) -> Result<Vec<Run>> {
@@ -197,7 +213,10 @@ pub fn start_task(project: &Project, name: &str, actor: Actor) -> Result<Vec<Run
 }
 
 fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Result<Vec<Run>> {
-    let manifest = read_manifest(project)?;
+    let mut manifest = read_manifest(project)?;
+    if let Some(service) = manifest.services.get_mut(name) {
+        service.ports.extend(&project.ports);
+    }
     let order = order(&manifest, name)?;
     let _guard = project.exclusive()?;
     let _group_guard = group_guard(project, name)?;
@@ -206,7 +225,24 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
         && let Some(run) = project.named(name)?.filter(Run::active)
     {
         project.check_available(&run)?;
+        port_claims::check_reuse(&run, &manifest.services[name].ports)?;
         return Ok(vec![run]);
+    }
+    // Catch conflicts visible now before starting any dependency. Each new
+    // supervisor checks again when it takes ownership of its ports.
+    if order.len() > 1 {
+        let mut pending = Ports::new();
+        for key in &order {
+            let ports = &manifest.services[key].ports;
+            if !ports.is_empty() {
+                if let Some(run) = project.named(key)?.filter(Run::active) {
+                    port_claims::check_reuse(&run, ports)?;
+                } else {
+                    pending.extend(ports);
+                }
+            }
+        }
+        port_claims::acquire(project, &pending, false)?;
     }
     let mut groups = claims(project)?;
     let mut result = Vec::new();
@@ -218,6 +254,7 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
             continue;
         }
         let dir = project.root.join(&service.cwd).canonicalize()?;
+        launch.ports.clone_from(&service.ports);
         let before = project.named(&key)?.filter(Run::active);
         let run = launch.start_locked(
             Some(key),
@@ -239,6 +276,8 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
         }
         if let Some(port) = service.ready_tcp {
             let address = SocketAddr::from(([127, 0, 0, 1], port));
+            let verify_owner = cfg!(any(windows, target_os = "linux"))
+                && run.reserved_ports.iter().any(|p| p.get() == port);
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 ensure!(
@@ -246,7 +285,9 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
                     "{} exited before readiness",
                     run.id
                 );
-                if TcpStream::connect_timeout(&address, Duration::from_millis(150)).is_ok() {
+                if TcpStream::connect_timeout(&address, Duration::from_millis(150)).is_ok()
+                    && (!verify_owner || crate::endpoints::listening(project, &run, port))
+                {
                     break;
                 }
                 if Instant::now() >= deadline {

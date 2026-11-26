@@ -51,11 +51,16 @@ exports.run = async () => {
       : items;
     return rows.find(n => n.run.id === id);
   };
+  const probe = require('node:net').createServer().listen(0, '127.0.0.1');
+  await require('node:events').once(probe, 'listening');
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
   const task = await cli(
     '--agent', '--session', 'editor-original',
     'run',
     '--name',
     'live-check',
+    '--port', String(port),
     '--',
     'powershell.exe',
     '-NoProfile',
@@ -226,6 +231,7 @@ exports.run = async () => {
     }
     assert.equal(vscode.window.terminals.length, terminals);
     const row = await eventually(() => find(task.id, 'active'));
+    assert.ok(api.provider.getTreeItem(row).tooltip.includes(String(port)));
     assert.match(api.provider.getTreeItem(row).description, /running/);
     await vscode.commands.executeCommand('runfader.logs', row);
     const logged = (pid) =>
