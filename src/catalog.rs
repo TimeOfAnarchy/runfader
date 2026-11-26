@@ -132,28 +132,18 @@ impl Catalog {
             .get("nodes")
             .map(|v| v.as_object().context("map nodes must be an object"))
             .transpose()?;
-        let mut aliases = BTreeSet::new();
-        for (id, node) in nodes.into_iter().flatten() {
-            ensure!(
-                services.is_some_and(|s| s.contains_key(id)),
-                "unknown map service {id}"
-            );
-            if let Some(label) = node.get("task") {
-                let label = label.as_str().context("task alias must be a string")?;
-                ensure!(
-                    !label.is_empty() && aliases.insert(label.to_string()),
-                    "invalid or duplicate task alias: {label}"
-                );
-                let entry = catalog
-                    .tasks
-                    .entry(label.to_string())
-                    .or_insert_with(|| Entry {
-                        source: "Runfader".into(),
-                        service: None,
-                        config: Value::Null,
-                    });
-                entry.service = Some(id.clone());
-            }
+        let aliases =
+            services::graph::aliases(nodes, |id| services.is_some_and(|s| s.contains_key(id)))?;
+        for (&label, &id) in &aliases {
+            let entry = catalog
+                .tasks
+                .entry(label.to_owned())
+                .or_insert_with(|| Entry {
+                    source: "Runfader".into(),
+                    service: None,
+                    config: Value::Null,
+                });
+            entry.service = Some(id.to_owned());
         }
         for id in services.into_iter().flatten().map(|(id, _)| id) {
             if nodes
@@ -190,7 +180,7 @@ impl Catalog {
                 for task in snapshot.tasks {
                     let mut name = task.name;
                     if let Some(entry) = catalog.tasks.get_mut(&name) {
-                        if aliases.contains(&name) {
+                        if aliases.contains_key(name.as_str()) {
                             continue;
                         }
                         if task.source == "tasks.json" && entry.source == "tasks.json" {

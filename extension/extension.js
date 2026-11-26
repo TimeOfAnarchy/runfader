@@ -533,7 +533,6 @@ function activate(context) {
   });
   const board = dashboards(context, {
     cli,
-    runs: (f) => cache.get(f.uri.toString()) || [],
     choose,
     stopAgentRuns,
     log: showLog,

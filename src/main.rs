@@ -137,6 +137,8 @@ enum Action {
     },
     /// Preview dependency order without starting processes.
     Plan { service: String },
+    /// Show the workspace process map with current runs, dependencies and runtime links.
+    Graph,
     /// List recorded groups that can be stopped.
     Groups,
     /// Stop runs owned by this group, retaining shared dependencies.
@@ -303,6 +305,7 @@ fn execute() -> Result<()> {
             json!(services::up(&project, &service, actor)?)
         }
         Action::Plan { service } => json!(services::plan(&project, &service)?),
+        Action::Graph => services::graph::snapshot(&project)?,
         Action::Groups => json!(services::groups(&project)?),
         Action::Down { service } => json!(services::down(&project, &service, actor)?),
         Action::Wait { target, timeout } => json!(project.wait(&target, timeout)?),
@@ -331,6 +334,10 @@ fn execute() -> Result<()> {
     Ok(())
 }
 fn print_result(value: &Value) -> Result<()> {
+    if value.get("edges").is_some() {
+        println!("{}", serde_json::to_string_pretty(value)?);
+        return Ok(());
+    }
     if let Some(tasks) = value["tasks"].as_array() {
         if let Some(warning) = value["warning"].as_str() {
             eprintln!("{warning}");

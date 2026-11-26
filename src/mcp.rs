@@ -111,6 +111,12 @@ fn tools() -> Vec<Value> {
         &["service"],
     );
     add(
+        "map",
+        "Read the same workspace process map as VS Code. Returns nodes with current status and run IDs, plus directed dependency and labeled runtime edges. Group active/total counts distinct processes, including transitive dependencies.",
+        json!({}),
+        &[],
+    );
+    add(
         "plan",
         "Show the dependency order without starting anything.",
         json!({"service":string}),
@@ -345,6 +351,13 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
             );
             brief(&control_options(project, args)?.restart(param("target")?, agent)?)
         }
+        "map" => {
+            ensure!(
+                args.as_object().is_some_and(|a| a.is_empty()),
+                "map takes no arguments"
+            );
+            services::graph::snapshot(project)?
+        }
         "plan" => json!(services::plan(project, param("service")?)?),
         "up" => {
             let (project, fields) = launch_options(project, args, session)?;
@@ -426,7 +439,7 @@ pub fn serve(mut project: Project) -> Result<()> {
                                 .filter(|v| VERSIONS.contains(v))
                                 .unwrap_or(VERSIONS[0]);
                             Ok(
-                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project processes so the developer can see them. Discover tasks with list_tasks and launch by exact name with run_task. Include a short reason when launching or restarting. Use wait_any with run IDs to watch several tasks for failure. Use ps to find an existing run and its ports. Use wait_for with the run ID for readiness (pattern and cursor:0 for startup, or port), or exit:true for completion. Use logs with grep or level:error for diagnostics and next_cursor for more output. Add ttl in seconds or stop_with_session to agent-only watchers. Respect pins and session owners. Override a foreign lease only for a required control action and explain why. Use restart for a new generation. Use plan and up for configured groups. Put launch dependencies in runfader.json and labeled runtime links in runfader.map.json."}),
+                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project processes so the developer can see them. Discover tasks with list_tasks and launch by exact name with run_task. Include a short reason when launching or restarting. Use wait_any with run IDs to watch several tasks for failure. Use ps to find an existing run and its ports. Use wait_for with the run ID for readiness (pattern and cursor:0 for startup, or port), or exit:true for completion. Use logs with grep or level:error for diagnostics and next_cursor for more output. Add ttl in seconds or stop_with_session to agent-only watchers. Respect pins and session owners. Override a foreign lease only for a required control action and explain why. Use restart for a new generation. Use map for the shared process graph, plan for launch order and up to start a group. Put launch dependencies in runfader.json and labeled runtime links in runfader.map.json."}),
                             )
                         }
                         Some("ping") => Ok(json!({})),

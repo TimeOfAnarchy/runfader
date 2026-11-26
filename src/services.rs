@@ -2,7 +2,7 @@ use crate::port_claims::{self, Ports};
 use crate::shutdown::Shutdown;
 use crate::store::{Actor, Project, Run, check_name, lock_file, write_json};
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -13,9 +13,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Deserialize)]
+pub mod graph;
+
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
+    #[serde(default)]
     services: BTreeMap<String, Service>,
 }
 #[derive(Deserialize)]
@@ -65,11 +68,23 @@ pub fn transfer(project: &Project, old: &str, new: &str) -> Result<()> {
     Ok(())
 }
 
+fn config<T: DeserializeOwned>(project: &Project, name: &str) -> Result<Option<T>> {
+    let bytes = match fs::read(project.root.join(name)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result.with_context(|| format!("reading {name}"))?,
+    };
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    ensure!(
+        bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{'),
+        "{name} must be a JSON object"
+    );
+    serde_json::from_slice(bytes)
+        .map(Some)
+        .with_context(|| format!("parsing {name}"))
+}
+
 fn read_manifest(project: &Project) -> Result<Manifest> {
-    let path = project.root.join("runfader.json");
-    Ok(serde_json::from_slice(
-        &fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
-    )?)
+    config(project, "runfader.json")?.context("missing runfader.json")
 }
 fn claims(project: &Project) -> Result<Claims> {
     match fs::read(project.storage.join("groups.json")) {
@@ -140,24 +155,8 @@ fn group_guard(project: &Project, name: &str) -> Result<fs::File> {
         .with_context(|| format!("group {name} is changing"))?;
     Ok(file)
 }
-fn visit(
-    name: &str,
-    manifest: &Manifest,
-    visiting: &mut BTreeSet<String>,
-    order: &mut Vec<String>,
-) -> Result<()> {
+fn validate_service(name: &str, task: &Service) -> Result<()> {
     check_name(name)?;
-    if order.iter().any(|s| s == name) {
-        return Ok(());
-    }
-    ensure!(
-        visiting.insert(name.into()),
-        "dependency cycle through {name}"
-    );
-    let task = manifest
-        .services
-        .get(name)
-        .with_context(|| format!("unknown service {name}"))?;
     ensure!(
         !task.argv.is_empty() || !task.depends_on.is_empty(),
         "{name} needs argv or depends_on"
@@ -165,6 +164,10 @@ fn visit(
     ensure!(
         !task.argv.is_empty() || task.ready_tcp.is_none(),
         "a group cannot have ready_tcp"
+    );
+    ensure!(
+        !task.argv.is_empty() || task.ports.is_empty(),
+        "declare TCP ports on a process, not group {name}"
     );
     if let Some(policy) = &task.shutdown {
         ensure!(
@@ -175,34 +178,66 @@ fn visit(
             .validate()
             .with_context(|| format!("invalid shutdown for {name}"))?;
     }
-    for dep in &task.depends_on {
-        visit(dep, manifest, visiting, order)?;
-    }
-    visiting.remove(name);
-    order.push(name.into());
     Ok(())
+}
+
+// Postorder preserves declared launch order. An explicit stack also handles
+// long chains when the dashboard requests every service in the workspace.
+fn dependencies<'a>(
+    m: &'a Manifest,
+    roots: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<&'a str>> {
+    let mut order = Vec::new();
+    let mut done = BTreeSet::new();
+    let mut visiting = BTreeSet::new();
+    let mut stack = Vec::new();
+    for root in roots {
+        stack.push((root, false));
+        while let Some((id, leaving)) = stack.pop() {
+            if leaving {
+                visiting.remove(id);
+                done.insert(id);
+                order.push(id);
+            } else if !done.contains(id) {
+                ensure!(visiting.insert(id), "dependency cycle through {id}");
+                let service = m
+                    .services
+                    .get(id)
+                    .with_context(|| format!("unknown service {id}"))?;
+                validate_service(id, service)?;
+                stack.push((id, true));
+                stack.extend(
+                    service
+                        .depends_on
+                        .iter()
+                        .rev()
+                        .map(|dep| (dep.as_str(), false)),
+                );
+            }
+        }
+    }
+    Ok(order)
 }
 pub fn plan(project: &Project, name: &str) -> Result<Vec<String>> {
     let m = read_manifest(project)?;
     order(&m, name)
 }
 fn order(m: &Manifest, name: &str) -> Result<Vec<String>> {
-    let mut order = Vec::new();
-    visit(name, m, &mut BTreeSet::new(), &mut order)?;
+    let order = dependencies(m, [name])?;
+    validate_ports(m, order.iter().copied())?;
+    Ok(order.into_iter().map(str::to_owned).collect())
+}
+
+fn validate_ports<'a>(m: &Manifest, members: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let mut owners = BTreeMap::new();
-    for key in &order {
-        let service = &m.services[key];
-        for port in &service.ports {
-            ensure!(
-                !service.argv.is_empty(),
-                "declare TCP port {port} on a process, not group {key}"
-            );
+    for key in members {
+        for port in &m.services[key].ports {
             if let Some(other) = owners.insert(port, key) {
                 bail!("TCP port {port} is declared by both {other} and {key}");
             }
         }
     }
-    Ok(order)
+    Ok(())
 }
 pub fn up(project: &Project, name: &str, actor: Actor) -> Result<Vec<Run>> {
     start(project, name, actor, false)

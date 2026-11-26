@@ -99,6 +99,8 @@ In `ps`, `reserved_ports` shows the run's declaration and `ports` shows its obse
 
 ## Process map
 
+Open **Process map** in VS Code, call MCP `map` with `{}`, or run `runfader graph --json` to read the same native snapshot. Each dependency edge points from a service or group to its prerequisite. Follow a node's `run.id` when requesting logs or controlling that generation. A map works without an open editor or a manifest.
+
 The diagram uses the dependency graph from `runfader.json` and current supervisor records. Solid connections lead from a group or service on the left to its dependencies on the right. Group counts include its distinct running processes. Running indicates process liveness. Standalone active runs appear alongside the manifest. History is available in the sidebar.
 
 An agent or developer can add an optional `runfader.map.json` beside the manifest. Each node key is a service or group ID. A task alias routes the exact picker label through the same named service. Dashed links describe a runtime relationship such as a worker calling an API. They have no effect on launch order. The editor reloads both files on save.

@@ -117,9 +117,6 @@ exports.run = async () => {
     return JSON.parse(result.content[0].text);
   }
   try {
-    const { projectConfig, buildGraph } = require(
-      path.join(ext.extensionPath, 'project-map.js'),
-    );
     await fs.writeFile(
       path.join(folder.uri.fsPath, 'runfader.json'),
       JSON.stringify({
@@ -143,7 +140,6 @@ exports.run = async () => {
         nodes: { probe: { label: 'Probe', task: 'dev:service' } },
       }),
     );
-    const conf = await projectConfig(folder.uri.fsPath);
     const entries = await api.listTasks(folder);
     assert.equal(entries.find((e) => e.name === 'stack').service, 'stack');
     assert.deepEqual(entries, (await mcp('list_tasks', { limit: 100 })).tasks);
@@ -201,7 +197,8 @@ exports.run = async () => {
         probe.id,
       );
       assert.deepEqual(await cli('groups'), ['stack']);
-      const graph = buildGraph(conf, await cli('ps'), await cli('groups'));
+      const graph = await cli('graph');
+      assert.deepEqual(await mcp('map', {}), graph);
       assert.equal(graph.nodes.find((n) => n.id === 'stack').active, 1);
       const panel = await vscode.commands.executeCommand(
         'runfader.map',
@@ -212,6 +209,14 @@ exports.run = async () => {
           panel?.webview.html.includes('Runfader'),
       );
       assert.ok(panel.webview.html.includes('id="stop-agent-runs"'));
+      let rendered;
+      const post = panel.webview.postMessage.bind(panel.webview);
+      panel.webview.postMessage = message => {
+        if (message.type === 'state') rendered = message.graph;
+        return post(message);
+      };
+      await vscode.commands.executeCommand('runfader.refresh');
+      assert.deepEqual(await eventually(() => rendered), graph);
       panel.dispose();
       const activeProbe = await eventually(() => find(probe.id, 'active'));
       await vscode.commands.executeCommand('runfader.stop', activeProbe);
@@ -220,7 +225,7 @@ exports.run = async () => {
         return row?.run.status === 'stopping' && row;
       });
       assert.match(api.provider.getTreeItem(draining).contextValue, /stopping-force/);
-      const stoppingMap = buildGraph(conf, await cli('ps'), await cli('groups'));
+      const stoppingMap = await mcp('map', {});
       assert.equal(stoppingMap.nodes.find((n) => n.id === 'stack').status, 'stopping');
       assert.ok(stoppingMap.nodes.find((n) => n.id === 'probe').run.stoppingSince);
       await vscode.commands.executeCommand('runfader.logs', draining);
@@ -257,7 +262,7 @@ exports.run = async () => {
     const agentRow = api.provider.getTreeItem(next);
     assert.match(agentRow.description, /cli-editor-qa.*verify log follow/);
     assert.match(agentRow.tooltip, /cli-editor-qa/);
-    const mapped = buildGraph(conf, await cli('ps'), await cli('groups')).nodes.find(n => n.run?.id === newer.id);
+    const mapped = (await cli('graph')).nodes.find(n => n.run?.id === newer.id);
     assert.deepEqual([mapped.run.session, mapped.run.reason], ['cli-editor-qa', 'verify log follow']);
     await eventually(() => logged(newer.pid));
     await vscode.commands.executeCommand('runfader.stopAgentRuns');

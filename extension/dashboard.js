@@ -1,18 +1,13 @@
 const vscode = require("vscode");
 const fs = require("node:fs");
 const { randomBytes } = require("node:crypto");
-const { projectConfig, buildGraph } = require("./project-map");
 
-function dashboards(context, { cli, runs, choose, stopAgentRuns, log, refresh, report }) {
+function dashboards(context, { cli, choose, stopAgentRuns, log, refresh, report }) {
   const open = new Map();
   async function update(entry) {
     const epoch = ++entry.epoch;
     try {
-      const [config, groups] = await Promise.all([
-        projectConfig(entry.folder.uri.fsPath),
-        cli(entry.folder, "groups"),
-      ]);
-      const graph = buildGraph(config, runs(entry.folder), groups);
+      const graph = await cli(entry.folder, "graph");
       if (entry.epoch !== epoch) return;
       entry.graph = graph;
       await entry.panel.webview.postMessage({
@@ -72,14 +67,12 @@ function dashboards(context, { cli, runs, choose, stopAgentRuns, log, refresh, r
         else if (msg.action === "down" && n.kind === "group" && n.claimed)
           await cli(folder, "down", n.id);
         else {
-          const run = runs(folder).find(
-            (r) => r.id === n.run?.id && r.id === msg.runId,
-          );
-          if (!run) return;
-          if (msg.action === "logs") return await log({ folder, run });
+          const id = n.run?.id;
+          if (!id || id !== msg.runId) return;
+          if (msg.action === "logs") return await log({ folder, run: await cli(folder, "ps", id) });
           if (msg.action === "force" || msg.action === "stop")
-            await cli(folder, "stop", run.id, "--no-wait", ...(msg.action === "force" ? ["--force"] : []));
-          else if (msg.action === "restart") await cli(folder, "restart", run.id);
+            await cli(folder, "stop", id, "--no-wait", ...(msg.action === "force" ? ["--force"] : []));
+          else if (msg.action === "restart") await cli(folder, "restart", id);
           else return;
         }
         await refresh();

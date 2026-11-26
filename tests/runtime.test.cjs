@@ -113,6 +113,89 @@ function mcp(t, f) {
 const idle = [process.execPath, '-e', 'setInterval(()=>{},1000)'];
 const lifetimeEnv = { RUNFADER_STOP_GRACE_MS: '120' };
 
+test('CLI and MCP share the live process map across groups, aliases and generations', async (t) => {
+  const f = await fixture(t);
+  const agent = mcp(t, f);
+  await agent.init();
+  const map = () => agent.tool('map', {});
+  assert.deepEqual(await map(), { nodes: [], edges: [] });
+  const { tools } = await agent.request('tools/list', {});
+  assert.ok(tools.some(tool => tool.name === 'map'));
+  await assert.rejects(agent.tool('map', { service: 'unknown' }), /takes no arguments/);
+  const outsider = await f.call('run', '--name', 'stack', '--', ...idle);
+  assert.equal((await map()).nodes[0].id, '@' + outsider.id);
+  const services = {
+    db: { argv: idle }, api: { argv: idle, depends_on: ['db'] },
+    worker: { argv: idle, depends_on: ['db'] }, stack: { depends_on: ['api', 'worker'] },
+  };
+  await fs.writeFile(path.join(f.root, 'runfader.json'), '\uFEFF' + JSON.stringify({ services }));
+  const links = [{ from: 'api', to: 'worker', label: 'dispatch' }, { from: 'worker', to: 'api', label: 'callback' }];
+  await fs.writeFile(path.join(f.root, 'runfader.map.json'), '\uFEFF' + JSON.stringify({
+    nodes: { stack: { task: 'dev:stack', label: 'Dev stack', description: 'Three processes' } }, links,
+  }));
+  const db = await agent.tool('run', { name: 'db', argv: idle, reason: 'check map ownership' });
+  const partial = await map();
+  assert.deepEqual(partial, await f.call('graph'));
+  const node = (graph, id) => graph.nodes.find(n => n.id === id);
+  const stack = node(partial, 'stack');
+  assert.deepEqual([stack.label, stack.description, stack.task, stack.kind, stack.active, stack.total, stack.status],
+    ['Dev stack', 'Three processes', 'dev:stack', 'group', 1, 3, 'partial']);
+  assert.equal(node(partial, '@' + outsider.id).run.id, outsider.id);
+  assert.deepEqual(partial.edges.filter(e => e.type === 'runtime'), links.map(e => ({...e, type: 'runtime'})));
+  assert.deepEqual(partial.edges.filter(e => e.type === 'dependency').map(e => [e.from,e.to]).sort(),
+    [['api','db'],['stack','api'],['stack','worker'],['worker','db']]);
+  assert.deepEqual(await f.call('plan', 'stack'), ['db','api','worker','stack']);
+  assert.deepEqual([node(partial, 'db').run.session, node(partial, 'db').run.reason], [db.owner, db.reason]);
+  const launch = await agent.tool('run_task', { name: 'dev:stack' });
+  assert.equal(launch.runs[0].id, db.id);
+  const running = node(await map(), 'stack');
+  assert.deepEqual([running.claimed, running.active, running.status], [true, 3, 'running']);
+  const next = await f.call('restart', db.id);
+  assert.equal(node(await map(), 'db').run.id, next.id);
+  await f.call('stop', next.id, '--force');
+  await f.call('stop', outsider.id, '--force');
+  const stopped = await map();
+  assert.deepEqual(stopped, await f.call('graph'));
+  assert.equal(node(stopped, 'db').status, 'stopped');
+  assert.equal(node(stopped, 'db').run.pid, undefined);
+  assert.equal(node(stopped, '@' + outsider.id), undefined);
+});
+
+test('map validates launch closures and decorations without touching process state', async (t) => {
+  const f = await fixture(t);
+  const agent = mcp(t, f);
+  await agent.init();
+  const manifest = services => fs.writeFile(path.join(f.root, 'runfader.json'), JSON.stringify({ services }));
+  const decorate = data => fs.writeFile(path.join(f.root, 'runfader.map.json'), JSON.stringify(data));
+  const bad = async pattern => {
+    await assert.rejects(f.call('graph'), pattern);
+    await assert.rejects(agent.tool('map', {}), pattern);
+  };
+  const pair = { a: { argv: idle, ports: [3030] }, b: { argv: idle, ports: [3030] } };
+  await manifest(pair);
+  assert.equal((await f.call('graph')).nodes.length, 2);
+  await manifest({ ...pair, both: { depends_on: ['a','b'] } });
+  await bad(/port 3030 is declared by both/);
+  await assert.rejects(f.call('plan', 'both'), /port 3030 is declared by both/);
+  await manifest({ a: { depends_on: ['b'] }, b: { depends_on: ['a'] } });
+  await bad(/dependency cycle/);
+  await manifest({ a: { depends_on: ['missing'] } });
+  await bad(/unknown service missing/);
+  await manifest(pair);
+  for (const [data, error] of [
+    [{ nodes: { missing: {} } }, /unknown map service/],
+    [{ nodes: { a: { task: 'same' }, b: { task: 'same' } } }, /duplicate task alias/],
+    [{ nodes: { b: { label: 12 } } }, /invalid label/],
+    [{ links: [{ from: 'a', to: 'missing', label: 'calls' }] }, /invalid runtime link/],
+    [{ links: [{ from: 'a', to: 'b', label: ' ' }] }, /invalid runtime link/],
+  ]) {
+    await decorate(data);
+    await bad(error);
+  }
+  assert.deepEqual(await f.call('ps'), []);
+  assert.deepEqual(await f.call('groups'), []);
+});
+
 test('same-client connections get distinct owners; reasons belong to the launched generation', async (t) => {
   const f = await fixture(t, lifetimeEnv);
   const a = mcp(t, f), b = mcp(t, f);
