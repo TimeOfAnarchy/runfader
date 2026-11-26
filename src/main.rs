@@ -35,6 +35,12 @@ struct Cli {
     /// Identify CLI actions as agent actions and respect human pins.
     #[arg(long, global = true)]
     agent: bool,
+    /// Why this generation is being launched or restarted.
+    #[arg(long, global = true)]
+    reason: Option<String>,
+    /// Stable CLI agent session label for launches or restarts.
+    #[arg(long, global = true, requires = "agent")]
+    session: Option<String>,
     #[command(subcommand)]
     action: Action,
 }
@@ -137,6 +143,36 @@ fn main() {
 fn execute() -> Result<()> {
     let cli = Cli::parse();
     let mut project = Project::open(cli.project.as_deref())?;
+    if cli.reason.is_some() || cli.session.is_some() {
+        anyhow::ensure!(
+            matches!(
+                cli.action,
+                Action::Run { .. }
+                    | Action::RunTask { .. }
+                    | Action::Task { .. }
+                    | Action::Up { .. }
+                    | Action::Restart { .. }
+            ),
+            "--reason and --session apply to launches and restarts"
+        );
+        project.reason = cli
+            .reason
+            .as_deref()
+            .map(store::launch_reason)
+            .transpose()?;
+        if let Some(session) = cli.session {
+            anyhow::ensure!(
+                cli.agent
+                    && !session.is_empty()
+                    && session.len() <= 80
+                    && session
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+                "--session requires --agent and a label of 1–80 ASCII letters, digits, dots, underscores or hyphens"
+            );
+            project.owner = Some(format!("cli-{session}"));
+        }
+    }
     let actor = if cli.agent {
         Actor::Agent
     } else {
@@ -297,6 +333,12 @@ fn print_result(value: &Value) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
+        if let Some(owner) = value["owner"].as_str() {
+            println!("  Session  {owner}");
+        }
+        if let Some(reason) = value["reason"].as_str() {
+            println!("  Reason  {reason}");
+        }
         if let Some(ports) = value["ports"].as_array() {
             let ports = ports.iter().map(Value::to_string).collect::<Vec<_>>();
             println!("  TCP listening  {}", ports.join(", "));

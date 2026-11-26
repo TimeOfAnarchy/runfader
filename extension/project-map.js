@@ -93,6 +93,8 @@ function buildGraph(config, runs, groups) {
           id: run.id,
           pid: live(run.status) ? run.pid : null,
           owner: run.client || run.actor,
+          session: run.owner,
+          reason: run.reason,
           status: run.status,
           exit: run.exit_code,
           pinned: run.pinned,

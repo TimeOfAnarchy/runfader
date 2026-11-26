@@ -39,6 +39,8 @@ const words = {
   restart: ["Restart", "Перезапустить"],
   logs: ["Logs", "Журнал"],
   owner: ["Started by", "Запустил"],
+  session: ["Session", "Сессия"],
+  reason: ["Launch reason", "Цель запуска"],
   task: ["Task", "Задача"],
   exit: ["Exit code", "Код выхода"],
   active: ["Running processes", "Активные процессы"],
@@ -282,6 +284,8 @@ function inspect() {
   fact("task", n.task);
   fact("PID", n.run?.pid);
   if (n.run?.owner) fact("owner", tr(n.run.owner));
+  fact("session", n.run?.session);
+  fact("reason", n.run?.reason);
   fact("exit", n.run?.exit);
   fact("error", n.run?.error);
   if (n.run?.shutdown && ["running", "starting", "stopping"].includes(n.status)) {

@@ -10,10 +10,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+mod wait_any;
 
 fn tools() -> Vec<Value> {
     let string = json!({"type":"string","minLength":1});
-    let target = json!({"target":string});
+    let reason = json!({"type":"string","minLength":1,"maxLength":crate::store::MAX_REASON,"description":"One short line explaining why this run is needed, shown to the developer."});
     let ttl = json!({"type":"integer","minimum":1,"description":"Stop a newly launched run after this many seconds."});
     let stop_with_session = json!({"type":"boolean","description":"Stop a newly launched run when this MCP connection ends."});
     let mut specs = Vec::new();
@@ -29,13 +30,13 @@ fn tools() -> Vec<Value> {
     add(
         "run_task",
         "Launch a task from list_tasks by its exact name. Reuses matching active services. Returns run IDs for logs and wait.",
-        json!({"name":string,"inputs":{"type":"object","additionalProperties":{"type":"string"}},"file":string,"ttl":ttl,"stop_with_session":stop_with_session}),
+        json!({"name":string,"inputs":{"type":"object","additionalProperties":{"type":"string"}},"file":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session}),
         &["name"],
     );
     add(
         "run",
         "Launch a background executable with literal arguments. An active matching name is reused.",
-        json!({"name":string,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string,"ttl":ttl,"stop_with_session":stop_with_session}),
+        json!({"name":string,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session}),
         &["argv"],
     );
     add(
@@ -80,6 +81,16 @@ fn tools() -> Vec<Value> {
         &["target"],
     );
     add(
+        "wait_any",
+        "Watch specific run IDs. By default return the first observed failure or lost supervisor with a short log tail. Use event:exit for any completion. Returns all_finished if every run finishes without the requested event.",
+        json!({
+            "ids":{"type":"array","items":string,"minItems":1,"maxItems":wait_any::MAX_IDS,"uniqueItems":true,"description":"Immutable run IDs from run, run_task, up or ps."},
+            "event":{"type":"string","enum":["failure","exit"],"default":"failure"},
+            "timeout":{"type":"integer","minimum":0,"maximum":crate::logtools::MAX_TIMEOUT,"default":15}
+        }),
+        &["ids"],
+    );
+    add(
         "stop",
         "Apply the run's shutdown rule and return immediately. While stopping, use logs or wait. Set force:true for immediate tree termination. Human pins apply. Configure a service in runfader.json with shutdown.force_after_ms (milliseconds or \"never\") and optional shutdown.argv (instance-specific command).",
         json!({"target":string,"force":{"type":"boolean"}}),
@@ -88,13 +99,13 @@ fn tools() -> Vec<Value> {
     add(
         "restart",
         "Stop this run and launch a new generation. Human pins apply.",
-        target,
+        json!({"target":string,"reason":reason}),
         &["target"],
     );
     add(
         "up",
         "Start a configured service or group and its dependencies.",
-        json!({"service":string,"ttl":ttl,"stop_with_session":stop_with_session}),
+        json!({"service":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session}),
         &["service"],
     );
     for (name, description) in [
@@ -137,6 +148,12 @@ fn brief(run: &Run) -> Value {
     if let Some(client) = &run.client {
         row["client"] = json!(client);
     }
+    if let Some(owner) = &run.owner {
+        row["owner"] = json!(owner);
+    }
+    if let Some(reason) = &run.reason {
+        row["reason"] = json!(reason);
+    }
     if let Some(lifetime) = &run.lifetime {
         row["lifetime"] = json!(lifetime);
     }
@@ -146,13 +163,22 @@ fn brief(run: &Run) -> Value {
     row
 }
 
+fn reason(args: &Value) -> Result<Option<String>> {
+    args.get("reason")
+        .map(|v| crate::store::launch_reason(v.as_str().context("reason must be a string")?))
+        .transpose()
+}
+
 fn launch_options(
     project: &Project,
     args: &Value,
     session: Option<&str>,
 ) -> Result<(Project, Value)> {
+    let mut project = project.clone();
+    project.reason = reason(args)?;
     let mut args = args.clone();
     let fields = args.as_object_mut().context("expected launch arguments")?;
+    fields.remove("reason");
     let ttl = fields
         .remove("ttl")
         .map(|v| {
@@ -170,7 +196,6 @@ fn launch_options(
     } else {
         None
     };
-    let mut project = project.clone();
     project.lifetime = Lifetime::new(ttl, session)?;
     Ok((project, args))
 }
@@ -263,6 +288,7 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
         }
         "logs" => serde_json::from_value::<LogArgs>(args.clone())?.read(project)?,
         "wait" => brief(&project.wait(param("target")?, num("timeout")?.unwrap_or(15))?),
+        "wait_any" => serde_json::from_value::<wait_any::Args>(args.clone())?.wait(project)?,
         "wait_for" => {
             json!(serde_json::from_value::<WaitArgs>(args.clone())?.wait(project)?)
         }
@@ -274,10 +300,26 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
                 .unwrap_or(false);
             brief(&project.stop(param("target")?, agent, force)?)
         }
-        "restart" => brief(&project.restart(param("target")?, agent)?),
+        "restart" => {
+            ensure!(
+                args.as_object().is_some_and(|fields| fields
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "target" | "reason"))),
+                "unexpected restart argument"
+            );
+            let mut project = project.clone();
+            project.reason = reason(args)?;
+            brief(&project.restart(param("target")?, agent)?)
+        }
         "plan" => json!(services::plan(project, param("service")?)?),
         "up" => {
-            let (project, _) = launch_options(project, args, session)?;
+            let (project, fields) = launch_options(project, args, session)?;
+            ensure!(
+                fields
+                    .as_object()
+                    .is_some_and(|f| f.len() == 1 && f.contains_key("service")),
+                "expected service and launch options"
+            );
             json!(
                 services::up(&project, param("service")?, agent)?
                     .iter()
@@ -315,6 +357,10 @@ fn launch_session(
 }
 
 pub fn serve(mut project: Project) -> Result<()> {
+    // Public attribution is independent of the private stop_with_session marker.
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("creating MCP session ID: {e}"))?;
+    project.owner = Some(format!("mcp-{:032x}", u128::from_be_bytes(nonce)));
     let mut workers: Vec<(bool, std::thread::JoinHandle<Result<()>>)> = Vec::new();
     let mut initialized = false;
     let mut session = None;
@@ -346,7 +392,7 @@ pub fn serve(mut project: Project) -> Result<()> {
                                 .filter(|v| VERSIONS.contains(v))
                                 .unwrap_or(VERSIONS[0]);
                             Ok(
-                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project processes so the developer can see them. Discover tasks with list_tasks and launch by exact name with run_task. Use ps to find an existing run and its ports. Use wait_for with the run ID for readiness (pattern and cursor:0 for startup, or port), or exit:true for completion. Use logs with grep or level:error for diagnostics and next_cursor for more output. Add ttl in seconds or stop_with_session to agent-only watchers. Respect human pins and use restart for a new generation. Use plan and up for configured groups. Put launch dependencies in runfader.json and labeled runtime links in runfader.map.json."}),
+                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project processes so the developer can see them. Discover tasks with list_tasks and launch by exact name with run_task. Include a short reason when launching or restarting. Use wait_any with run IDs to watch several tasks for failure. Use ps to find an existing run and its ports. Use wait_for with the run ID for readiness (pattern and cursor:0 for startup, or port), or exit:true for completion. Use logs with grep or level:error for diagnostics and next_cursor for more output. Add ttl in seconds or stop_with_session to agent-only watchers. Respect human pins and use restart for a new generation. Use plan and up for configured groups. Put launch dependencies in runfader.json and labeled runtime links in runfader.map.json."}),
                             )
                         }
                         Some("ping") => Ok(json!({})),
@@ -360,8 +406,10 @@ pub fn serve(mut project: Project) -> Result<()> {
                                     Err((-32602, "Unknown tool"))
                                 } else {
                                     workers.retain(|(_, job)| !job.is_finished());
-                                    let waiting =
-                                        matches!(name, "wait" | "wait_for" | "restart" | "down");
+                                    let waiting = matches!(
+                                        name,
+                                        "wait" | "wait_for" | "wait_any" | "restart" | "down"
+                                    );
                                     if workers.len() >= 32
                                         || (waiting
                                             && workers.iter().filter(|(w, _)| *w).count() >= 16)

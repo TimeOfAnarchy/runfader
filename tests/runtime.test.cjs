@@ -113,6 +113,71 @@ function mcp(t, f) {
 const idle = [process.execPath, '-e', 'setInterval(()=>{},1000)'];
 const lifetimeEnv = { RUNFADER_STOP_GRACE_MS: '120' };
 
+test('same-client connections get distinct owners; reasons belong to the launched generation', async (t) => {
+  const f = await fixture(t, lifetimeEnv);
+  const a = mcp(t, f), b = mcp(t, f);
+  await Promise.all([a.init(), b.init()]);
+  await fs.writeFile(path.join(f.root, 'runfader.json'), JSON.stringify({ services: {
+    db: { argv: idle }, api: { argv: idle, depends_on: ['db'] },
+  } }));
+  const db = await a.tool('run', { name: 'db', argv: idle, reason: '  login e2e  ' });
+  assert.match(db.owner, /^mcp-[0-9a-f]{32}$/);
+  assert.equal(db.reason, 'login e2e');
+  const [shared, api] = await b.tool('up', { service: 'api', reason: 'preview' });
+  assert.deepEqual([shared.id, shared.owner, shared.reason], [db.id, db.owner, db.reason]);
+  assert.notEqual(api.owner, db.owner);
+  assert.equal(api.reason, 'preview');
+  for (const invalid of ['', 'a\nb', 'x'.repeat(241), 1]) {
+    await assert.rejects(b.tool('restart', { target: api.id, reason: invalid }), /reason/i);
+  }
+  const next = await a.tool('restart', { target: api.id, reason: 'verify fix' });
+  assert.equal(next.owner, db.owner);
+  assert.equal(next.reason, 'verify fix');
+  const old = await a.tool('ps', { target: api.id });
+  assert.equal(old.reason, 'preview');
+  assert.equal(old.owner, api.owner);
+  const cfgDir = path.join(f.root, '.vscode');
+  await fs.mkdir(cfgDir);
+  await fs.writeFile(path.join(cfgDir, 'tasks.json'), JSON.stringify({
+    version: '2.0.0', tasks: [{ label: 'check', type: 'process', command: process.execPath, args: ['-v'] }],
+  }));
+  const { runs: [check] } = await b.tool('run_task', { name: 'check', reason: 'check runtime' });
+  assert.equal(check.owner, api.owner);
+  assert.equal(check.reason, 'check runtime');
+  const cli = await f.call('--agent', '--session', 'qa', 'run', '--reason', 'cli test', '--', process.execPath, '-v');
+  assert.deepEqual([cli.owner, cli.reason], ['cli-qa', 'cli test']);
+  const manual = await f.call('restart', next.id);
+  assert.equal(manual.owner, undefined);
+  assert.equal(manual.reason, undefined);
+  await a.close();
+  assert.equal((await b.tool('ps', { target: db.id, detail: true })).status, 'running');
+});
+
+test('wait_any reports one failed generation while other runs and MCP calls continue', async (t) => {
+  const f = await fixture(t, lifetimeEnv), s = mcp(t, f);
+  await s.init();
+  const good = await s.tool('run', { argv: [process.execPath, '-v'] });
+  await f.call('wait', good.id);
+  const live = await s.tool('run', { name: 'api', argv: idle });
+  const fail = await s.tool('run', { argv: [process.execPath, '-e',
+    "setInterval(()=>{if(require('fs').existsSync('go')){console.error('fixture failure');process.exit(7)}},30)"] });
+  const ids = [good.id, live.id, fail.id];
+  assert.deepEqual(await s.tool('wait_any', { ids, timeout: 0 }), { outcome: 'timeout' });
+  const waiting = s.tool('wait_any', { ids, timeout: 6 });
+  await s.request('ping', {});
+  await fs.writeFile(path.join(f.root, 'go'), '');
+  const match = await waiting;
+  assert.equal(match.outcome, 'matched');
+  assert.deepEqual([match.run.id, match.run.status, match.run.exit_code], [fail.id, 'failed', 7]);
+  assert.match(match.tail, /fixture failure/);
+  assert.equal((await s.tool('wait_any', { ids, event: 'exit', timeout: 0 })).run.id, good.id);
+  await f.call('stop', live.id);
+  assert.deepEqual(await s.tool('wait_any', { ids: ids.slice(0, 2) }), { outcome: 'all_finished' });
+  for (const bad of [[], ['api'], [good.id, good.id], [good.id, 'r-unknown'], Array(33).fill(good.id)]) {
+    await assert.rejects(s.tool('wait_any', { ids: bad, event: 'exit', timeout: 0 }));
+  }
+});
+
 test('an opted-in agent run expires while MCP is still connected', { timeout: 12000 }, async (t) => {
   const f = await fixture(t, lifetimeEnv);
   const { call } = f;

@@ -1,6 +1,6 @@
 [package]
 name = "runfader"
-version = "0.6.3"
+version = "0.7.0"
 edition = "2024"
 description = "Shared local process console for developers and coding agents"
 publish = false
@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
 jsonc-parser = { version = "0.34.0", features = ["serde"] }
 pathdiff = "0.2"
 process-wrap = { version = "10", default-features = false, features = ["std", "job-object", "process-group", "creation-flags"] }

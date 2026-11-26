@@ -33,6 +33,10 @@ pub struct Run {
     #[serde(default)]
     pub client: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<crate::lifetime::LifetimeInfo>,
     pub created_ms: u64,
     pub previous: Option<String>,
@@ -84,6 +88,8 @@ pub struct LogPage {
 #[derive(Clone)]
 pub struct Project {
     pub client: Option<String>,
+    pub owner: Option<String>,
+    pub reason: Option<String>,
     pub lifetime: crate::lifetime::Lifetime,
     pub root: PathBuf,
     pub cwd: PathBuf,
@@ -95,6 +101,17 @@ pub(crate) fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+pub(crate) const MAX_REASON: usize = 240;
+
+pub(crate) fn launch_reason(text: &str) -> Result<String> {
+    ensure!(
+        !text.trim().is_empty()
+            && !text.chars().any(char::is_control)
+            && text.chars().count() <= MAX_REASON,
+        "reason must be one nonempty line of at most {MAX_REASON} characters"
+    );
+    Ok(text.trim().to_owned())
 }
 pub(crate) fn json_read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
@@ -196,6 +213,8 @@ impl Project {
             cwd,
             storage,
             client: None,
+            owner: None,
+            reason: None,
             lifetime: Default::default(),
         })
     }
@@ -346,6 +365,8 @@ impl Project {
             cwd: crate::lifecycle::display_path(&cwd),
             actor,
             client: self.client.clone(),
+            owner: self.owner.clone(),
+            reason: self.reason.clone(),
             lifetime: if use_lifetime {
                 self.lifetime.info()
             } else {

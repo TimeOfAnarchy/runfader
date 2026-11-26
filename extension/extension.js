@@ -294,12 +294,16 @@ function activate(context) {
         item.history ? '' : activeStatus,
         r.status === 'failed' ? exit : '',
         item.history ? when : '',
-        r.client || r.actor,
+        [r.client || r.actor, r.owner?.startsWith('mcp-') ? r.owner.slice(4, 12) : r.owner]
+          .filter(Boolean).join(' · '),
+        r.reason,
         r.pinned ? 'pinned' : '',
       ]
         .filter(Boolean)
         .join(' · ');
       row.tooltip = [
+        r.reason && ui('Launch reason · ', 'Цель запуска · ') + r.reason,
+        r.owner && ui('Session · ', 'Сессия · ') + r.owner,
         r.argv.join(' '),
         r.cwd,
         r.id,

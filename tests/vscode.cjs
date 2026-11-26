@@ -243,9 +243,14 @@ exports.run = async () => {
     await vscode.commands.executeCommand('runfader.pin', row);
     await assert.rejects(cli('--agent', 'restart', 'live-check'), /pinned/);
     await vscode.commands.executeCommand('runfader.unpin', row);
-    const newer = await cli('--agent', 'restart', 'live-check');
+    const newer = await cli('--agent', '--session', 'editor-qa', 'restart', 'live-check', '--reason', 'verify log follow');
     await eventually(() => find(task.id, 'history'));
     const next = await eventually(() => find(newer.id, 'active'));
+    const agentRow = api.provider.getTreeItem(next);
+    assert.match(agentRow.description, /cli-editor-qa.*verify log follow/);
+    assert.match(agentRow.tooltip, /cli-editor-qa/);
+    const mapped = buildGraph(conf, await cli('ps'), await cli('groups')).nodes.find(n => n.run?.id === newer.id);
+    assert.deepEqual([mapped.run.session, mapped.run.reason], ['cli-editor-qa', 'verify log follow']);
     await eventually(() => logged(newer.pid));
     await vscode.commands.executeCommand('runfader.stopAgentRuns');
     const stopped = await eventually(() => find(newer.id, 'history'));
