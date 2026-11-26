@@ -40,14 +40,16 @@ exports.run = async () => {
         )
       ).stdout,
     );
-  const find = async (id, label) => {
+  const find = async (id, kind) => {
     const group = (await api.provider.getChildren()).find(
-      (g) => g.label === label,
+      (g) => g.kind === kind,
     );
-    return (
-      group &&
-      (await api.provider.getChildren(group)).find((n) => n.run.id === id)
-    );
+    if (!group) return;
+    const items = await api.provider.getChildren(group);
+    const rows = kind === 'history'
+      ? (await Promise.all(items.map(task => api.provider.getChildren(task)))).flat()
+      : items;
+    return rows.find(n => n.run.id === id);
   };
   const task = await cli(
     'run',
@@ -205,10 +207,10 @@ exports.run = async () => {
       );
       assert.ok(panel.webview.html.includes('id="stop-agent-runs"'));
       panel.dispose();
-      const activeProbe = await eventually(() => find(probe.id, 'Active'));
+      const activeProbe = await eventually(() => find(probe.id, 'active'));
       await vscode.commands.executeCommand('runfader.stop', activeProbe);
       const draining = await eventually(async () => {
-        const row = await find(probe.id, 'Active');
+        const row = await find(probe.id, 'active');
         return row?.run.status === 'stopping' && row;
       });
       assert.match(api.provider.getTreeItem(draining).contextValue, /stopping-force/);
@@ -222,7 +224,7 @@ exports.run = async () => {
       await cli('stop', probe.id, '--force');
     }
     assert.equal(vscode.window.terminals.length, terminals);
-    const row = await eventually(() => find(task.id, 'Active'));
+    const row = await eventually(() => find(task.id, 'active'));
     assert.match(api.provider.getTreeItem(row).description, /running/);
     await vscode.commands.executeCommand('runfader.logs', row);
     const logged = (pid) =>
@@ -242,11 +244,27 @@ exports.run = async () => {
     await assert.rejects(cli('--agent', 'restart', 'live-check'), /pinned/);
     await vscode.commands.executeCommand('runfader.unpin', row);
     const newer = await cli('--agent', 'restart', 'live-check');
-    await eventually(() => find(task.id, 'History'));
-    const next = await eventually(() => find(newer.id, 'Active'));
+    await eventually(() => find(task.id, 'history'));
+    const next = await eventually(() => find(newer.id, 'active'));
     await eventually(() => logged(newer.pid));
     await vscode.commands.executeCommand('runfader.stopAgentRuns');
-    await eventually(() => find(newer.id, 'History'));
+    const stopped = await eventually(() => find(newer.id, 'history'));
+    const stoppedRow = api.provider.getTreeItem(stopped);
+    assert.doesNotMatch(stoppedRow.description, /(?:exit|код) -?\d/i);
+    assert.match(stoppedRow.description, /\d/);
+    assert.match(stoppedRow.tooltip, /(?:exit|код) -?\d+/i);
+    const failure = await find(fail.id, 'history');
+    assert.match(api.provider.getTreeItem(failure).description, /(?:exit|код) 4/i);
+    const history = (await api.provider.getChildren()).find(n => n.kind === 'history');
+    const generations = (await api.provider.getChildren(history)).filter(n => n.label === 'live-check');
+    assert.equal(generations.length, 1);
+    const historyRows = await api.provider.getChildren(generations[0]);
+    assert.deepEqual(historyRows.map(n => n.run.id), [newer.id, task.id]);
+    for (const generation of historyRows) {
+      const { command, arguments: args } = api.provider.getTreeItem(generation).command;
+      await vscode.commands.executeCommand(command, ...args);
+      await eventually(() => logged(generation.run.pid));
+    }
     assert.equal((await cli('ps', newer.id)).stopped_by, 'human');
     const { sgrFilter } = require(path.join(ext.extensionPath, 'color-log.js'));
     const ansi = sgrFilter();

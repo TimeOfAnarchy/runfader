@@ -7,11 +7,21 @@ const { provide } = require('./catalog-provider');
 const { runLabel, live: isLive } = require('./project-map');
 const { colorLog } = require('./color-log');
 const { runStatus } = require('./run-status');
+const { historyTasks, runCount, clearHistory } = require('./history');
 const { dashboards } = require('./dashboard');
 const ru = vscode.env.language.startsWith('ru');
 const ui = (en, translated) => (ru ? translated : en);
 const pickTitle = ui('Run a task…', 'Запустить задачу…');
 const mapTitle = ui('Process map', 'Карта процессов');
+const historyTime = new Intl.DateTimeFormat(vscode.env.language, {
+  day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+});
+const historyStatus = {
+  stopped: ui('Stopped', 'Остановлен'),
+  exited: ui('Completed', 'Завершён'),
+  failed: ui('Failed', 'Сбой'),
+  lost: ui('Supervisor lost', 'Связь потеряна'),
+};
 
 function activate(context) {
   const binary = context.asAbsolutePath(
@@ -151,11 +161,12 @@ function activate(context) {
             const watcher = fs.watch(
               location,
               { recursive: true },
-              (_, filename) => {
+              (event, filename) => {
                 const file = String(filename || '');
                 const base = path.basename(file);
                 if (
                   !file ||
+                  (event === 'rename' && file === base && base.startsWith('r-')) ||
                   ['state.json', 'stop.json', 'force.json', 'pinned', 'groups.json'].includes(base)
                 )
                   schedule();
@@ -203,12 +214,6 @@ function activate(context) {
     const runs = cache.get(folder.uri.toString()) || [];
     const live = runs.filter((r) => isLive(r.status));
     const ended = runs.filter((r) => !isLive(r.status));
-    const groups = [
-      ['Active', live],
-      ['History', ended],
-    ]
-      .filter(([, items]) => items.length)
-      .map(([label, items]) => ({ kind: 'group', folder, label, items }));
     return [
       {
         kind: 'shortcut',
@@ -224,8 +229,9 @@ function activate(context) {
         command: 'map',
         icon: 'type-hierarchy',
       },
-      ...groups,
-    ];
+      { kind: 'active', folder, label: ui('Current runs', 'Сейчас'), items: live },
+      { kind: 'history', folder, label: ui('Run history', 'История запусков'), items: ended },
+    ].filter(item => !item.items || item.items.length);
   }
   const provider = {
     onDidChangeTreeData: changed.event,
@@ -237,11 +243,13 @@ function activate(context) {
           : folders.map((folder) => ({ kind: 'folder', folder }));
       }
       if (item.kind === 'folder') return folderItems(item.folder);
-      if (item.kind === 'group')
+      if (item.kind === 'history') return historyTasks(item.folder, item.items);
+      if (item.kind === 'active' || item.kind === 'historyTask')
         return item.items.map((run) => ({
           kind: 'run',
           folder: item.folder,
           run,
+          history: item.kind === 'historyTask',
         }));
       return [];
     },
@@ -263,21 +271,29 @@ function activate(context) {
         row.iconPath = new vscode.ThemeIcon('root-folder');
         return row;
       }
-      if (item.kind === 'group') {
+      if (['active', 'history', 'historyTask'].includes(item.kind)) {
         const row = new vscode.TreeItem(
           item.label,
-          item.label === 'Active' ? Expanded : Collapsed,
+          item.kind === 'active' ? Expanded : Collapsed,
         );
-        row.id = item.folder.uri.toString() + '#' + item.label;
-        row.description = String(item.items.length);
+        row.id = item.folder.uri.toString() + '#' + item.kind + (item.key || '');
+        row.description = item.kind === 'active' ? String(item.items.length) : runCount(item.items.length, ui);
+        row.contextValue = item.kind;
+        if (item.kind === 'historyTask') row.tooltip = item.items[0].cwd;
         return row;
       }
       const r = item.run;
-      const row = new vscode.TreeItem(runLabel(r), None);
+      const result = historyStatus[r.status] || r.status;
+      const row = new vscode.TreeItem(item.history ? result : runLabel(r), None);
       row.id = item.folder.uri.toString() + '#' + r.id;
+      const exit = r.exit_code == null ? '' : ui('exit ', 'код ') + r.exit_code;
+      const when = r.ended_ms != null ? historyTime.format(r.ended_ms)
+        : ui('Started ', 'Запущен ') + historyTime.format(r.created_ms);
+      const activeStatus = r.status === 'stopping' ? ui('Stopping…', 'Завершается…') : r.status;
       row.description = [
-        r.status === 'stopping' ? ui('Stopping…', 'Завершается…') : r.status,
-        r.exit_code == null ? '' : 'exit ' + r.exit_code,
+        item.history ? '' : activeStatus,
+        r.status === 'failed' ? exit : '',
+        item.history ? when : '',
         r.client || r.actor,
         r.pinned ? 'pinned' : '',
       ]
@@ -287,7 +303,9 @@ function activate(context) {
         r.argv.join(' '),
         r.cwd,
         r.id,
-        new Date(r.created_ms).toLocaleString(),
+        ui('Started ', 'Запущен ') + new Date(r.created_ms).toLocaleString(),
+        r.ended_ms != null && ui('Ended ', 'Завершён ') + new Date(r.ended_ms).toLocaleString(),
+        exit,
         r.error,
       ]
         .filter(Boolean)
@@ -372,7 +390,7 @@ function activate(context) {
       if (session === logSession && session.dirty) queueLog(session);
     }
   }
-  function showLog(item, { continuing = false, color = false, follow = true } = {}) {
+  function showLog(item, { continuing = false, color = false, follow = !item?.history } = {}) {
     if (!item?.run) return;
     clearTimeout(logSession?.timer);
     logSession?.unwatch?.();
@@ -432,6 +450,15 @@ function activate(context) {
       }),
     );
   register('refresh', refresh);
+  register('clearHistory', async (item) => {
+    const folder = item?.folder || await pickFolder();
+    if (!folder) return;
+    try {
+      await clearHistory(folder, { cli, cliInput, window: vscode.window, ui });
+    } finally {
+      await refresh();
+    }
+  });
 
   async function listTasks(folder) {
     const page = await cli(folder, 'list-tasks');

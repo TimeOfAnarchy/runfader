@@ -58,6 +58,9 @@ enum Action {
         keep: usize,
         #[arg(long)]
         apply: bool,
+        /// Limit deletion to run IDs from a JSON preview array on stdin.
+        #[arg(long, requires = "apply")]
+        ids_stdin: bool,
     },
     /// List shared project tasks, optionally filtering their names.
     ListTasks {
@@ -156,7 +159,21 @@ fn execute() -> Result<()> {
                 ))
             }
         }
-        Action::Prune { keep, apply } => json!(project.prune(keep, apply)?),
+        Action::Prune {
+            keep,
+            apply,
+            ids_stdin,
+        } => {
+            let ids = if ids_stdin {
+                Some(
+                    serde_json::from_reader(io::stdin().lock())
+                        .context("reading previewed run IDs")?,
+                )
+            } else {
+                None
+            };
+            json!(project.prune(keep, apply, ids.as_ref())?)
+        }
         Action::ListTasks { query } => {
             catalog::Catalog::load(&project)?.list(&project, &query, 0, usize::MAX)
         }

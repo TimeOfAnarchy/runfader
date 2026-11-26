@@ -2,7 +2,7 @@
   "name": "runfader",
   "displayName": "Runfader — Agent Task Console",
   "description": "See and control the local processes started by developers and coding agents.",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "icon": "media/runfader.png",
   "publisher": "timeofanarchy",
   "license": "UNLICENSED",
@@ -66,6 +66,12 @@
       }
     ],
     "commands": [
+      {
+        "command": "runfader.clearHistory",
+        "title": "%runfader.clearHistory%",
+        "category": "Runfader",
+        "icon": "$(trash)"
+      },
       {
         "command": "runfader.logsColor",
         "title": "Open Color Log",
@@ -206,6 +212,11 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "runfader.clearHistory",
+          "when": "view == runfader.runs && viewItem == history",
+          "group": "inline"
+        },
         {
           "command": "runfader.logsColor",
           "when": "view == runfader.runs && viewItem =~ /^run/",

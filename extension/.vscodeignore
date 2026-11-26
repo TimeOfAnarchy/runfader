@@ -2,6 +2,8 @@
 !extension.js
 !color-log.js
 !run-status.js
+!history.js
+!package.nls*.json
 !task-catalog.js
 !catalog-provider.js
 !project-map.js

@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -93,15 +94,20 @@ impl Project {
         Ok(found)
     }
 
-    pub fn prune(&self, keep: usize, apply: bool) -> Result<Vec<String>> {
+    pub fn prune(
+        &self,
+        keep: usize,
+        apply: bool,
+        ids: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<String>> {
         let _guard = self.exclusive()?;
-        self.prune_locked(keep, apply, false, None)
+        self.prune_locked(keep, apply, ids, None)
     }
     fn prune_locked(
         &self,
         keep: usize,
         apply: bool,
-        automatic: bool,
+        ids: Option<&BTreeSet<String>>,
         protected: Option<&str>,
     ) -> Result<Vec<String>> {
         if apply {
@@ -119,13 +125,13 @@ impl Project {
                 continue;
             }
             let dir = self.dir(&run.id)?;
-            if automatic && !dir.join("environment.bin").is_file() {
-                continue;
-            }
             candidates.push((run, dir));
         }
         let mut removed = vec![];
         for (run, dir) in candidates.into_iter().skip(keep) {
+            if ids.is_some_and(|selected| !selected.contains(&run.id)) {
+                continue;
+            }
             if apply {
                 self.remove_record(&dir, &run)?;
             }
@@ -193,7 +199,7 @@ impl Project {
         {
             return Ok(());
         }
-        self.prune_locked(keep, true, true, protected)?;
+        self.prune_locked(keep, true, None, protected)?;
         fs::write(stamp, b"")?;
         Ok(())
     }

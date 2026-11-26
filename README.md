@@ -8,6 +8,8 @@ Runfader is a local process console for developers and coding agents. The Rust C
 
 Install the VSIX through **Extensions → Install from VSIX…** in VS Code. Open a trusted project folder and select **Runfader** in the Activity Bar. **Run a task…** lists workspace tasks, detected provider tasks, named services and a shell command entry. Pick a task to run it under the native supervisor. **Process map** opens the live graph. Select a node to see who launched it, follow its output, restart it or stop it. The sidebar keeps previous generations and their logs.
 
+**Current runs** shows live processes. **Run history** groups past runs by task, newest first. Expand a task to see when each run ended and open its own log. Failed runs show their exit code inline. For a stopped run, hover over the row to see its recorded exit code. The trash button beside **Run history** previews how many runs and logs can be deleted from that project.
+
 The status bar shows active runs and failures across open project folders. Click it to open the run list. A newer run with the same name or an explicit restart clears the older generation from the failure count. When an agent run fails while the project is open, **Open log** in the notification shows that run's output, even after a restart. Opening a project with old failures updates the count silently.
 
 **Stop Agent Runs** in the process map or the sidebar toolbar requests shutdown for every unpinned agent run in the selected project, including agents' group members. Each supervisor follows the run's configured shutdown policy. Pinned runs and runs launched by a developer keep running. The CLI equivalent is `runfader stop-agent-runs`.
@@ -127,7 +129,7 @@ After a supervisor crash, `stop`, `restart` and a new named launch check the rec
 
 Per-workspace records and raw stdout/stderr live under the user's local application data. `RUNFADER_STATE_DIR` overrides the parent folder. Logs retain the current segment and its predecessor. Each defaults to 4 MiB. Set `RUNFADER_LOG_SEGMENT_BYTES` before launch to choose a segment size from 4 KiB to 64 MiB. `runfader logs` preserves ANSI, `--plain` strips terminal commands, and MCP returns plain text. Cursors count raw bytes across rotation. When requested bytes have expired, the response supplies `truncated_before` and resumes at the oldest available byte. In VS Code choose **Open Color Log** on a run for a read-only color viewer.
 
-On launch, at most once per minute, Runfader keeps the newest 100 eligible completed runs created by 0.4 or later. Set `RUNFADER_HISTORY_LIMIT` to change the count. To preview cleanup including older history, run `runfader prune --keep 100`. Add `--apply` to remove the listed run directories. Active, lost, pinned and group-owned records are protected. Named lookup uses a per-workspace index and can discover records from earlier versions.
+On launch, at most once per minute, Runfader keeps the newest 100 eligible completed runs per project, including older records without an environment snapshot. Set `RUNFADER_HISTORY_LIMIT` to change the count. For a cleanup preview, run `runfader prune --keep 100`. Add `--apply` to clean up. The editor deletes only IDs from its confirmed preview and checks eligibility again. Active, lost, pinned and group-owned records are protected. Named lookup uses a per-workspace index and can discover records from earlier versions.
 
 ## Build and verify on Windows x64
 

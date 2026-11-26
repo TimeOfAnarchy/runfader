@@ -605,7 +605,7 @@ test('MCP remains responsive during wait, plain byte cursors survive split ANSI 
   ).reduce((a, b) => a + b);
   assert.ok(bytes <= 8192);
 });
-test('active name lookup avoids unrelated history and automatic cleanup retains legacy records', async (t) => {
+test('automatic retention includes legacy records and keeps pinned legacy runs', async (t) => {
   const { call } = await fixture(t, { RUNFADER_HISTORY_LIMIT: '0' });
   const loc = await call('location');
   const cmd = [process.execPath, '-e', 'console.log("done")'];
@@ -614,6 +614,10 @@ test('active name lookup avoids unrelated history and automatic cleanup retains 
   const legacy = await call('run', '--name', 'legacy', '--', ...cmd);
   await call('wait', legacy.id);
   await fs.unlink(path.join(loc, legacy.id, 'environment.bin'));
+  const pinned = await call('run', '--name', 'kept', '--', ...cmd);
+  await call('wait', pinned.id);
+  await fs.unlink(path.join(loc, pinned.id, 'environment.bin'));
+  await call('pin', pinned.id);
   await fs.utimes(
     path.join(loc, 'lookup', 'retention'),
     new Date(0),
@@ -628,9 +632,10 @@ test('active name lookup avoids unrelated history and automatic cleanup retains 
     '-e',
     'setInterval(()=>{},1000)',
   );
-  assert.ok(!(await call('ps')).some((s) => s.id === old.id));
-  assert.ok((await call('ps')).some((s) => s.id === legacy.id));
-  const history = path.join(loc, legacy.id, 'state.json'),
+  assert.deepEqual((await call('ps')).map(s => s.id).sort(), [pinned.id, r.id].sort());
+  await assert.rejects(fs.stat(path.join(loc, old.id)), { code: 'ENOENT' });
+  await assert.rejects(fs.stat(path.join(loc, legacy.id)), { code: 'ENOENT' });
+  const history = path.join(loc, pinned.id, 'state.json'),
     saved = await fs.readFile(history);
   try {
     await fs.writeFile(history, 'broken unrelated history');
@@ -640,7 +645,7 @@ test('active name lookup avoids unrelated history and automatic cleanup retains 
   }
 });
 test('history preview and apply keep live, pinned and recorded group runs', async (t) => {
-  const { root, call } = await fixture(t);
+  const { root, env, call } = await fixture(t);
   const cmd = [process.execPath, '-e', 'console.log(42)'];
   const first = await call('run', '--name', 'one', '--', ...cmd);
   await call('wait', first.id);
@@ -660,12 +665,23 @@ test('history preview and apply keep live, pinned and recorded group runs', asyn
     '-e',
     'setInterval(()=>{},9999)',
   );
-  assert.deepEqual(await call('prune', '--keep', '0'), [first.id]);
+  const laterPinned = await call('run', '--', ...cmd);
+  await call('wait', laterPinned.id);
+  const preview = await call('prune', '--keep', '0');
+  assert.deepEqual(preview.sort(), [first.id, laterPinned.id].sort());
+  await call('pin', laterPinned.id);
+  const newer = await call('run', '--', ...cmd);
+  await call('wait', newer.id);
   assert.equal((await call('wait', 'one')).id, first.id);
-  assert.deepEqual(await call('prune', '--keep', '0', '--apply'), [first.id]);
+  const applying = execute(exe, ['--project', root, '--json', 'prune', '--keep', '0', '--apply', '--ids-stdin'], {
+    env, windowsHide: true,
+  });
+  applying.child.stdin.end(JSON.stringify(preview));
+  assert.deepEqual(JSON.parse((await applying).stdout), [first.id]);
+  assert.deepEqual(await call('prune', '--keep', '0', '--apply'), [newer.id]);
   assert.deepEqual(
     (await call('ps')).map((r) => r.id).sort(),
-    [live.id, pinned.id, owned.id].sort(),
+    [live.id, pinned.id, owned.id, laterPinned.id].sort(),
   );
   await assert.rejects(call('logs', 'one'), /no run named/);
 });
