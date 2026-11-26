@@ -1,6 +1,7 @@
 mod catalog;
 mod endpoints;
 mod environment;
+mod lease;
 mod lifecycle;
 mod lifetime;
 mod logstore;
@@ -35,12 +36,15 @@ struct Cli {
     /// Identify CLI actions as agent actions and respect human pins.
     #[arg(long, global = true)]
     agent: bool,
-    /// Why this generation is being launched or restarted.
+    /// Why this run is being launched or controlled.
     #[arg(long, global = true)]
     reason: Option<String>,
-    /// Stable CLI agent session label for launches or restarts.
-    #[arg(long, global = true, requires = "agent")]
+    /// Stable CLI agent session label for launch and control.
+    #[arg(long, global = true)]
     session: Option<String>,
+    /// Allow control of another agent session's run, retaining normal shutdown.
+    #[arg(long, global = true)]
+    override_lease: bool,
     #[command(subcommand)]
     action: Action,
 }
@@ -143,6 +147,20 @@ fn main() {
 fn execute() -> Result<()> {
     let cli = Cli::parse();
     let mut project = Project::open(cli.project.as_deref())?;
+    if cli.override_lease {
+        anyhow::ensure!(
+            cli.agent && cli.reason.is_some(),
+            "--override-lease requires --agent and --reason"
+        );
+        anyhow::ensure!(
+            matches!(
+                cli.action,
+                Action::Stop { .. } | Action::Restart { .. } | Action::Down { .. }
+            ),
+            "--override-lease applies to stop, restart and down"
+        );
+        project.override_lease = true;
+    }
     if cli.reason.is_some() || cli.session.is_some() {
         anyhow::ensure!(
             matches!(
@@ -152,8 +170,10 @@ fn execute() -> Result<()> {
                     | Action::Task { .. }
                     | Action::Up { .. }
                     | Action::Restart { .. }
+                    | Action::Stop { .. }
+                    | Action::Down { .. }
             ),
-            "--reason and --session apply to launches and restarts"
+            "--reason and --session apply to launch and control actions"
         );
         project.reason = cli
             .reason
@@ -185,14 +205,11 @@ fn execute() -> Result<()> {
         Action::Ps { target } => {
             if let Some(target) = target {
                 let run = project.resolve(&target)?;
-                endpoints::ps(&project, &[run], true, |run| json!(run)).remove(0)
+                endpoints::ps(&project, &[run], true, |run| project.run_details(run)).remove(0)
             } else {
-                json!(endpoints::ps(
-                    &project,
-                    &project.list()?,
-                    false,
-                    |run| json!(run)
-                ))
+                json!(endpoints::ps(&project, &project.list()?, false, |run| {
+                    project.run_details(run)
+                }))
             }
         }
         Action::Prune {
@@ -233,7 +250,7 @@ fn execute() -> Result<()> {
             force,
             no_wait,
         } => {
-            let run = project.stop(&target, actor, force)?;
+            let run = project.stop(&target, actor, lease::Control::stop(force))?;
             json!(if no_wait {
                 run
             } else {

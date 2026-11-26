@@ -285,7 +285,7 @@ pub fn down(project: &Project, name: &str, actor: Actor) -> Result<Vec<Run>> {
             let run = project.resolve(&claim.id)?;
             let transition = project.transition_guard(&run)?;
             if run.active() || run.status == "lost" {
-                run.allow_control(actor)?;
+                project.authorize(&run, actor, crate::lease::Control::Down)?;
                 targets.push((run, transition));
             }
         }
@@ -300,7 +300,7 @@ pub fn down(project: &Project, name: &str, actor: Actor) -> Result<Vec<Run>> {
     drop(guard);
     let mut stopped = Vec::new();
     for (run, _) in &targets {
-        let pending = project.stop(&run.id, actor, false)?;
+        let pending = project.stop(&run.id, actor, crate::lease::Control::Down)?;
         stopped.push(project.wait_for_stop(pending)?);
     }
     let _guard = project.exclusive()?;

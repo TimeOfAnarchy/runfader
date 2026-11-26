@@ -52,6 +52,7 @@ exports.run = async () => {
     return rows.find(n => n.run.id === id);
   };
   const task = await cli(
+    '--agent', '--session', 'editor-original',
     'run',
     '--name',
     'live-check',
@@ -243,8 +244,9 @@ exports.run = async () => {
     await vscode.commands.executeCommand('runfader.pin', row);
     await assert.rejects(cli('--agent', 'restart', 'live-check'), /pinned/);
     await vscode.commands.executeCommand('runfader.unpin', row);
-    const newer = await cli('--agent', '--session', 'editor-qa', 'restart', 'live-check', '--reason', 'verify log follow');
-    await eventually(() => find(task.id, 'history'));
+    const newer = await cli('--agent', '--session', 'editor-qa', 'restart', 'live-check', '--override-lease', '--reason', 'verify log follow');
+    const original = await eventually(() => find(task.id, 'history'));
+    assert.match(api.provider.getTreeItem(original).tooltip, /restart.*cli-editor-qa.*verify log follow/);
     const next = await eventually(() => find(newer.id, 'active'));
     const agentRow = api.provider.getTreeItem(next);
     assert.match(agentRow.description, /cli-editor-qa.*verify log follow/);

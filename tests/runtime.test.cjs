@@ -130,12 +130,17 @@ test('same-client connections get distinct owners; reasons belong to the launche
   for (const invalid of ['', 'a\nb', 'x'.repeat(241), 1]) {
     await assert.rejects(b.tool('restart', { target: api.id, reason: invalid }), /reason/i);
   }
-  const next = await a.tool('restart', { target: api.id, reason: 'verify fix' });
+  await assert.rejects(a.tool('restart', { target: api.id, reason: 'verify fix' }), /belongs to session/);
+  const next = await a.tool('restart', { target: api.id, override_lease: true, reason: 'verify fix' });
   assert.equal(next.owner, db.owner);
   assert.equal(next.reason, 'verify fix');
   const old = await a.tool('ps', { target: api.id });
   assert.equal(old.reason, 'preview');
   assert.equal(old.owner, api.owner);
+  const audited = await a.tool('ps', { target: api.id, detail: true });
+  assert.equal(audited.lease_history.length, 1);
+  assert.equal(audited.lease_history[0].action, 'restart');
+  assert.equal(audited.lease_history[0].session, db.owner);
   const cfgDir = path.join(f.root, '.vscode');
   await fs.mkdir(cfgDir);
   await fs.writeFile(path.join(cfgDir, 'tasks.json'), JSON.stringify({
@@ -151,6 +156,87 @@ test('same-client connections get distinct owners; reasons belong to the launche
   assert.equal(manual.reason, undefined);
   await a.close();
   assert.equal((await b.tool('ps', { target: db.id, detail: true })).status, 'running');
+});
+
+test('foreign leases survive disconnect, enforce pins, and audit graceful stop and escalation once', async (t) => {
+  const f = await fixture(t, lifetimeEnv);
+  const a = mcp(t, f), b = mcp(t, f);
+  await Promise.all([a.init(), b.init()]);
+  await fs.writeFile(path.join(f.root, 'runfader.json'), JSON.stringify({ services: {
+    api: { argv: idle, shutdown: { argv: [process.execPath, '-e', 'console.log("drain")'], force_after_ms: 'never' } },
+  } }));
+  const [run] = await a.tool('up', { service: 'api' });
+  const target = run.id;
+  await a.close();
+  const override = { target, override_lease: true, reason: 'rotate preview' };
+  for (const input of [{ target }, { target, force: true }, { target, reason: 'alone' },
+    { target, override_lease: true }, { ...override, reason: ' ' }, { ...override, override_lease: 'true' }]) {
+    await assert.rejects(b.tool('stop', input), /session|reason|boolean/);
+  }
+  await assert.rejects(f.call('--agent', 'stop', target, '--force'), /belongs to session/);
+  await f.call('pin', target);
+  await assert.rejects(b.tool('stop', { ...override, force: true }), /pinned/);
+  const untouched = await f.call('ps', target);
+  assert.equal(untouched.status, 'running');
+  assert.equal(untouched.lease_history, undefined);
+  await f.call('unpin', target);
+  await Promise.all([b.tool('stop', override), b.tool('stop', override)]);
+  await output(f.call, target, /drain/);
+  assert.equal((await f.call('ps', target)).status, 'stopping');
+  await b.tool('stop', { target, force: true, reason: 'drain stalled' });
+  await f.call('wait', target);
+  const stopped = await f.call('ps', target);
+  assert.equal(stopped.stop_method, 'forced');
+  assert.equal(stopped.owner, run.owner);
+  assert.deepEqual(stopped.lease_history.map(e => [e.action, e.reason]), [
+    ['stop', 'rotate preview'], ['force_stop', 'drain stalled'],
+  ]);
+  for (const event of stopped.lease_history) {
+    assert.match(event.session, /^mcp-/);
+    assert.notEqual(event.session, run.owner);
+    assert.equal(event.client, 'runtime-test');
+    assert.ok(event.at_ms > 0);
+  }
+  await b.tool('stop', { target });
+  assert.equal((await f.call('ps', target)).lease_history.length, 2);
+});
+
+test('group teardown preflights every lease and pin before stopping any member', async (t) => {
+  const f = await fixture(t, lifetimeEnv);
+  await fs.writeFile(path.join(f.root, 'runfader.json'), JSON.stringify({ services: {
+    db: { argv: idle }, worker: { argv: idle, depends_on: ['db'] },
+  } }));
+  const cli = (session, ...args) => f.call('--agent', '--session', session, ...args);
+  // Use a previous owner-aware binary here to exercise already-running supervisors.
+  const launch = await execute(process.env.RUNFADER_TEST_PREVIOUS_BINARY || exe,
+    ['--project', f.root, '--json', '--agent', '--session', 'alpha', 'up', 'worker'],
+    { env: f.env, windowsHide: true });
+  const [db] = JSON.parse(launch.stdout);
+  const worker = await cli('beta', 'restart', 'worker', '--override-lease', '--reason', 'check new worker');
+  await assert.rejects(cli('beta', 'down', 'worker'), /cli-alpha/);
+  await f.call('pin', db.id);
+  await assert.rejects(cli('beta', 'down', 'worker', '--override-lease', '--reason', 'cleanup'), /pinned/);
+  assert.deepEqual(await f.call('groups'), ['worker']);
+  assert.equal((await f.call('ps', worker.id)).status, 'running');
+  await f.call('unpin', db.id);
+  const down = await cli('beta', 'down', 'worker', '--override-lease', '--reason', 'cleanup');
+  assert.deepEqual(down.map(r => r.id), [worker.id, db.id]);
+  assert.equal((await f.call('ps', worker.id)).lease_history, undefined);
+  const history = (await f.call('ps', db.id)).lease_history;
+  assert.deepEqual(history.map(e => [e.action, e.session, e.reason]), [['down', 'cli-beta', 'cleanup']]);
+  assert.deepEqual(await f.call('groups'), []);
+});
+
+test('an unreadable override history blocks the takeover and preserves human control', async (t) => {
+  const { call } = await fixture(t, lifetimeEnv);
+  const run = await call('--agent', '--session', 'a', 'run', '--', ...idle);
+  const dir = path.join(await call('location'), run.id);
+  await fs.writeFile(path.join(dir, 'lease-history.json'), 'incomplete history');
+  await assert.rejects(call('--agent', '--session', 'b', 'stop', run.id, '--override-lease', '--reason', 'test'));
+  const status = await call('ps', run.id);
+  assert.equal(status.status, 'running');
+  assert.ok(status.lease_history_error);
+  assert.equal((await call('stop', run.id)).status, 'stopped');
 });
 
 test('wait_any reports one failed generation while other runs and MCP calls continue', async (t) => {
@@ -309,7 +395,7 @@ test(
       '-e',
       'console.log(process.ppid);setInterval(()=>{},1000)',
     ];
-    const api = await call('run', '--name', 'api', '--', ...argv);
+    const api = await call('--agent', '--session', 'original', 'run', '--name', 'api', '--', ...argv);
     const supervisor = Number((await output(call, api.id, /^\d+/)).trim());
     assert.ok(
       supervisor > 0 && supervisor !== process.pid && supervisor !== api.pid,
@@ -322,6 +408,7 @@ test(
     );
     assert.equal((await call('wait', api.id, '--timeout', '1')).status, 'lost');
     await call('unpin', api.id);
+    await assert.rejects(call('--agent', 'run', '--name', 'api', '--', ...argv), /belongs to session cli-original/);
     const newer = await call('run', '--name', 'api', '--', ...argv);
     assert.notEqual(newer.id, api.id);
     assert.equal((await call('wait', api.id)).stop_method, 'recovered');

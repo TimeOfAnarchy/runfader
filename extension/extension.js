@@ -294,6 +294,7 @@ function activate(context) {
         item.history ? '' : activeStatus,
         r.status === 'failed' ? exit : '',
         item.history ? when : '',
+        r.lease_history?.length ? ui('Lease override', 'Вмешательство агента') : '',
         [r.client || r.actor, r.owner?.startsWith('mcp-') ? r.owner.slice(4, 12) : r.owner]
           .filter(Boolean).join(' · '),
         r.reason,
@@ -311,6 +312,11 @@ function activate(context) {
         r.ended_ms != null && ui('Ended ', 'Завершён ') + new Date(r.ended_ms).toLocaleString(),
         exit,
         r.error,
+        r.lease_history_error && ui('Lease history unavailable · ', 'История аренды недоступна · ') + r.lease_history_error,
+        ...(r.lease_history || []).map(e => [
+          ui('Lease override', 'Вмешательство агента'),
+          historyTime.format(e.at_ms), e.action, e.client, e.session || 'CLI', e.reason,
+        ].filter(Boolean).join(' · ')),
       ]
         .filter(Boolean)
         .join('\n');

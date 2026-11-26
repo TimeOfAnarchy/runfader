@@ -14,7 +14,8 @@ mod wait_any;
 
 fn tools() -> Vec<Value> {
     let string = json!({"type":"string","minLength":1});
-    let reason = json!({"type":"string","minLength":1,"maxLength":crate::store::MAX_REASON,"description":"One short line explaining why this run is needed, shown to the developer."});
+    let reason = json!({"type":"string","minLength":1,"maxLength":crate::store::MAX_REASON,"description":"One short line explaining this launch or control action, shown to the developer."});
+    let override_lease = json!({"type":"boolean","description":"Explicitly override another agent session's lease. Requires reason; human pins still apply."});
     let ttl = json!({"type":"integer","minimum":1,"description":"Stop a newly launched run after this many seconds."});
     let stop_with_session = json!({"type":"boolean","description":"Stop a newly launched run when this MCP connection ends."});
     let mut specs = Vec::new();
@@ -93,13 +94,13 @@ fn tools() -> Vec<Value> {
     add(
         "stop",
         "Apply the run's shutdown rule and return immediately. While stopping, use logs or wait. Set force:true for immediate tree termination. Human pins apply. Configure a service in runfader.json with shutdown.force_after_ms (milliseconds or \"never\") and optional shutdown.argv (instance-specific command).",
-        json!({"target":string,"force":{"type":"boolean"}}),
+        json!({"target":string,"force":{"type":"boolean"},"override_lease":override_lease,"reason":reason}),
         &["target"],
     );
     add(
         "restart",
         "Stop this run and launch a new generation. Human pins apply.",
-        json!({"target":string,"reason":reason}),
+        json!({"target":string,"reason":reason,"override_lease":override_lease}),
         &["target"],
     );
     add(
@@ -108,15 +109,18 @@ fn tools() -> Vec<Value> {
         json!({"service":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session}),
         &["service"],
     );
-    for (name, description) in [
-        (
-            "plan",
-            "Show the dependency order without starting anything.",
-        ),
-        ("down", "Stop only runs owned exclusively by this group."),
-    ] {
-        add(name, description, json!({"service":string}), &["service"]);
-    }
+    add(
+        "plan",
+        "Show the dependency order without starting anything.",
+        json!({"service":string}),
+        &["service"],
+    );
+    add(
+        "down",
+        "Stop only runs owned exclusively by this group. Foreign agent leases require override_lease and a reason.",
+        json!({"service":string,"override_lease":override_lease,"reason":reason}),
+        &["service"],
+    );
     specs
 }
 #[derive(Deserialize)]
@@ -167,6 +171,21 @@ fn reason(args: &Value) -> Result<Option<String>> {
     args.get("reason")
         .map(|v| crate::store::launch_reason(v.as_str().context("reason must be a string")?))
         .transpose()
+}
+
+fn control_options(project: &Project, args: &Value) -> Result<Project> {
+    let mut project = project.clone();
+    project.reason = reason(args)?;
+    project.override_lease = args
+        .get("override_lease")
+        .map(|v| v.as_bool().context("override_lease must be a boolean"))
+        .transpose()?
+        .unwrap_or(false);
+    ensure!(
+        !project.override_lease || project.reason.is_some(),
+        "override_lease requires a reason"
+    );
+    Ok(project)
 }
 
 fn launch_options(
@@ -264,7 +283,13 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
                     .transpose()
             };
             let detail = flag("detail")?.unwrap_or(false);
-            let present = |r: &Run| if detail { json!(r) } else { brief(r) };
+            let present = |r: &Run| {
+                if detail {
+                    project.run_details(r)
+                } else {
+                    brief(r)
+                }
+            };
             if args.get("target").is_some() {
                 let run = project.resolve(param("target")?)?;
                 crate::endpoints::ps(project, &[run], true, present).remove(0)
@@ -298,18 +323,20 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
                 .map(|v| v.as_bool().context("force must be a boolean"))
                 .transpose()?
                 .unwrap_or(false);
-            brief(&project.stop(param("target")?, agent, force)?)
+            brief(&control_options(project, args)?.stop(
+                param("target")?,
+                agent,
+                crate::lease::Control::stop(force),
+            )?)
         }
         "restart" => {
             ensure!(
                 args.as_object().is_some_and(|fields| fields
                     .keys()
-                    .all(|k| matches!(k.as_str(), "target" | "reason"))),
+                    .all(|k| matches!(k.as_str(), "target" | "reason" | "override_lease"))),
                 "unexpected restart argument"
             );
-            let mut project = project.clone();
-            project.reason = reason(args)?;
-            brief(&project.restart(param("target")?, agent)?)
+            brief(&control_options(project, args)?.restart(param("target")?, agent)?)
         }
         "plan" => json!(services::plan(project, param("service")?)?),
         "up" => {
@@ -328,7 +355,7 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
             )
         }
         "down" => json!(
-            services::down(project, param("service")?, agent)?
+            services::down(&control_options(project, args)?, param("service")?, agent)?
                 .iter()
                 .map(brief)
                 .collect::<Vec<_>>()
@@ -392,7 +419,7 @@ pub fn serve(mut project: Project) -> Result<()> {
                                 .filter(|v| VERSIONS.contains(v))
                                 .unwrap_or(VERSIONS[0]);
                             Ok(
-                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project processes so the developer can see them. Discover tasks with list_tasks and launch by exact name with run_task. Include a short reason when launching or restarting. Use wait_any with run IDs to watch several tasks for failure. Use ps to find an existing run and its ports. Use wait_for with the run ID for readiness (pattern and cursor:0 for startup, or port), or exit:true for completion. Use logs with grep or level:error for diagnostics and next_cursor for more output. Add ttl in seconds or stop_with_session to agent-only watchers. Respect human pins and use restart for a new generation. Use plan and up for configured groups. Put launch dependencies in runfader.json and labeled runtime links in runfader.map.json."}),
+                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project processes so the developer can see them. Discover tasks with list_tasks and launch by exact name with run_task. Include a short reason when launching or restarting. Use wait_any with run IDs to watch several tasks for failure. Use ps to find an existing run and its ports. Use wait_for with the run ID for readiness (pattern and cursor:0 for startup, or port), or exit:true for completion. Use logs with grep or level:error for diagnostics and next_cursor for more output. Add ttl in seconds or stop_with_session to agent-only watchers. Respect pins and session owners. Override a foreign lease only for a required control action and explain why. Use restart for a new generation. Use plan and up for configured groups. Put launch dependencies in runfader.json and labeled runtime links in runfader.map.json."}),
                             )
                         }
                         Some("ping") => Ok(json!({})),

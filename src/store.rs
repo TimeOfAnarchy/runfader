@@ -1,3 +1,4 @@
+use crate::lease::Control;
 use crate::shutdown::{Shutdown, StopContext};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use process_wrap::std::CommandWrap;
@@ -90,6 +91,7 @@ pub struct Project {
     pub client: Option<String>,
     pub owner: Option<String>,
     pub reason: Option<String>,
+    pub override_lease: bool,
     pub lifetime: crate::lifetime::Lifetime,
     pub root: PathBuf,
     pub cwd: PathBuf,
@@ -215,6 +217,7 @@ impl Project {
             client: None,
             owner: None,
             reason: None,
+            override_lease: false,
             lifetime: Default::default(),
         })
     }
@@ -337,7 +340,7 @@ impl Project {
                 }
                 existing.allow_control(actor)?;
                 if existing.status == "lost" {
-                    self.stop_locked(existing, actor, false)?;
+                    self.stop_locked(existing, actor, Control::Stop)?;
                 }
             }
         }
@@ -677,9 +680,9 @@ impl Project {
         );
         Ok(())
     }
-    pub fn stop(&self, target: &str, actor: Actor, force: bool) -> Result<Run> {
+    pub fn stop(&self, target: &str, actor: Actor, action: Control) -> Result<Run> {
         let _guard = self.exclusive()?;
-        self.stop_locked(self.resolve(target)?, actor, force)
+        self.stop_locked(self.resolve(target)?, actor, action)
     }
     pub fn stop_agent_runs(&self) -> Result<usize> {
         // Pin, launch and restart take this same lock. Select and mark exact
@@ -695,7 +698,7 @@ impl Project {
                 continue;
             }
             let id = run.id.clone();
-            match self.stop_locked(run, Actor::Human, false) {
+            match self.stop_locked(run, Actor::Human, Control::Stop) {
                 Ok(_) => requested += 1,
                 Err(e) => errors.push(format!("{id}: {e:#}")),
             }
@@ -707,9 +710,13 @@ impl Project {
         );
         Ok(requested)
     }
-    pub(crate) fn stop_locked(&self, mut run: Run, actor: Actor, force: bool) -> Result<Run> {
-        run.allow_control(actor)?;
+    fn stop_locked(&self, mut run: Run, actor: Actor, action: Control) -> Result<Run> {
+        let reason = self.authorize(&run, actor, action)?;
+        let dir = self.dir(&run.id)?;
         if run.status == "lost" {
+            if let Some(reason) = reason {
+                self.record_override(&dir, action, reason)?;
+            }
             run.status = "stopped".into();
             run.stopped_by = Some(actor);
             run.ended_ms = Some(now());
@@ -720,13 +727,19 @@ impl Project {
         if !run.active() {
             return Ok(run);
         }
-        let dir = self.dir(&run.id)?;
+        let force = action == Control::ForceStop;
         ensure!(
             !force || run.shutdown.is_some(),
             "this supervisor predates force stop; use ordinary stop for this generation"
         );
         let marker = dir.join(if force { "force.json" } else { "stop.json" });
-        if !marker.is_file() && (force || !dir.join("force.json").is_file()) {
+        let signal = !marker.is_file() && (force || !dir.join("force.json").is_file());
+        if (signal || matches!(action, Control::Restart | Control::Down))
+            && let Some(reason) = reason
+        {
+            self.record_override(&dir, action, reason)?;
+        }
+        if signal {
             write_json(&marker, &actor)?;
         }
         self.read_run(&dir)
@@ -743,6 +756,7 @@ impl Project {
     pub fn restart(&self, target: &str, actor: Actor) -> Result<Run> {
         let guard = self.exclusive()?;
         let run = self.resolve(target)?;
+        self.authorize(&run, actor, Control::Restart)?;
         let _transition = self.transition_guard(&run)?;
         if let Some(name) = &run.name {
             ensure!(
@@ -754,7 +768,7 @@ impl Project {
             crate::environment::restore(&blob)?;
         }
         let policy = crate::services::restart_policy(self, &run)?;
-        let pending = self.stop_locked(run, actor, false)?;
+        let pending = self.stop_locked(run, actor, Control::Restart)?;
         drop(guard);
         let old = self.wait_for_stop(pending)?;
         let _guard = self.exclusive()?;
