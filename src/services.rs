@@ -31,6 +31,7 @@ struct Service {
     #[serde(default)]
     cwd: PathBuf,
     ready_tcp: Option<u16>,
+    crossfade_port: Option<std::num::NonZeroU16>,
     #[serde(default)]
     ports: Ports,
     shutdown: Option<Shutdown>,
@@ -39,13 +40,15 @@ struct Service {
 struct Claim {
     id: String,
     owned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    family: Option<String>,
 }
 type Claims = BTreeMap<String, Vec<Claim>>;
 pub(crate) fn protected(project: &Project) -> Result<BTreeSet<String>> {
     Ok(claims(project)?
         .into_values()
         .flatten()
-        .map(|claim| claim.id)
+        .flat_map(|claim| std::iter::once(claim.id).chain(claim.family))
         .collect())
 }
 
@@ -55,11 +58,12 @@ pub fn groups(project: &Project) -> Result<Vec<String>> {
 
 // Called while holding the project lock. A restart transfers the original
 // group's ownership to the new generation, including shared memberships.
-pub fn transfer(project: &Project, old: &str, new: &str) -> Result<()> {
+pub fn transfer(project: &Project, old: &str, new: &Run) -> Result<()> {
     let mut receipts = claims(project)?;
     let mut changed = false;
     for claim in receipts.values_mut().flatten().filter(|c| c.id == old) {
-        claim.id = new.to_owned();
+        claim.id.clone_from(&new.id);
+        claim.family = new.crossfade.as_ref().map(|s| s.family.clone());
         changed = true;
     }
     if changed {
@@ -88,7 +92,17 @@ fn read_manifest(project: &Project) -> Result<Manifest> {
 }
 fn claims(project: &Project) -> Result<Claims> {
     match fs::read(project.storage.join("groups.json")) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Ok(bytes) => {
+            let mut groups: Claims = serde_json::from_slice(&bytes)?;
+            for claim in groups.values_mut().flatten() {
+                if let Some(family) = &claim.family
+                    && let Some(route) = crate::crossfade::route(project, family)?
+                {
+                    claim.id = route.current;
+                }
+            }
+            Ok(groups)
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(Claims::new()),
         Err(err) => Err(err.into()),
     }
@@ -157,6 +171,16 @@ fn group_guard(project: &Project, name: &str) -> Result<fs::File> {
 }
 fn validate_service(name: &str, task: &Service) -> Result<()> {
     check_name(name)?;
+    if let Some(other) = task.crossfade_port {
+        let primary = task
+            .ready_tcp
+            .and_then(std::num::NonZeroU16::new)
+            .with_context(|| format!("{name}: crossfade_port needs a nonzero ready_tcp"))?;
+        ensure!(
+            primary != other && task.ports.iter().all(|p| *p == primary),
+            "{name}: crossfade needs two distinct ports and permits only ready_tcp in ports"
+        );
+    }
     ensure!(
         !task.argv.is_empty() || !task.depends_on.is_empty(),
         "{name} needs argv or depends_on"
@@ -231,7 +255,13 @@ fn order(m: &Manifest, name: &str) -> Result<Vec<String>> {
 fn validate_ports<'a>(m: &Manifest, members: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let mut owners = BTreeMap::new();
     for key in members {
-        for port in &m.services[key].ports {
+        let service = &m.services[key];
+        let mut ports = service.ports.clone();
+        if let Some(other) = service.crossfade_port {
+            ports.insert(other);
+            ports.extend(service.ready_tcp.and_then(std::num::NonZeroU16::new));
+        }
+        for port in ports {
             if let Some(other) = owners.insert(port, key) {
                 bail!("TCP port {port} is declared by both {other} and {key}");
             }
@@ -260,7 +290,8 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
         && let Some(run) = project.named(name)?.filter(Run::active)
     {
         project.check_available(&run)?;
-        port_claims::check_reuse(&run, &manifest.services[name].ports)?;
+        let (_, ports) = slot_ports(name, &manifest.services[name], Some(&run))?;
+        port_claims::check_reuse(&run, &ports)?;
         return Ok(vec![run]);
     }
     // Catch conflicts visible now before starting any dependency. Each new
@@ -268,10 +299,12 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
     if order.len() > 1 {
         let mut pending = Ports::new();
         for key in &order {
-            let ports = &manifest.services[key].ports;
-            if !ports.is_empty() {
-                if let Some(run) = project.named(key)?.filter(Run::active) {
-                    port_claims::check_reuse(&run, ports)?;
+            let service = &manifest.services[key];
+            if !service.ports.is_empty() || service.crossfade_port.is_some() {
+                let existing = project.named(key)?.filter(Run::active);
+                let (_, ports) = slot_ports(key, service, existing.as_ref())?;
+                if let Some(run) = existing {
+                    port_claims::check_reuse(&run, &ports)?;
                 } else {
                     pending.extend(ports);
                 }
@@ -289,8 +322,8 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
             continue;
         }
         let dir = project.root.join(&service.cwd).canonicalize()?;
-        launch.ports.clone_from(&service.ports);
         let before = project.named(&key)?.filter(Run::active);
+        (launch.crossfade_slot, launch.ports) = slot_ports(&key, service, before.as_ref())?;
         let run = launch.start_locked(
             Some(key),
             service.argv.clone(),
@@ -306,10 +339,16 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
             group.push(Claim {
                 id: run.id.clone(),
                 owned,
+                family: run.crossfade.as_ref().map(|s| s.family.clone()),
             });
             write_json(&project.storage.join("groups.json"), &groups)?;
         }
-        if let Some(port) = service.ready_tcp {
+        if let Some(port) = run
+            .crossfade
+            .as_ref()
+            .map(|s| s.port.get())
+            .or(service.ready_tcp)
+        {
             let address = SocketAddr::from(([127, 0, 0, 1], port));
             let verify_owner = cfg!(any(windows, target_os = "linux"))
                 && run.reserved_ports.iter().any(|p| p.get() == port);
@@ -320,9 +359,7 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
                     "{} exited before readiness",
                     run.id
                 );
-                if TcpStream::connect_timeout(&address, Duration::from_millis(150)).is_ok()
-                    && (!verify_owner || crate::endpoints::listening(project, &run, port))
-                {
+                if tcp_ready(project, &run, address, verify_owner) {
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -343,6 +380,52 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
         result.push(run);
     }
     Ok(result)
+}
+
+fn slot_ports(
+    name: &str,
+    service: &Service,
+    existing: Option<&Run>,
+) -> Result<(Option<crate::crossfade::Instance>, Ports)> {
+    let Some(other) = service.crossfade_port else {
+        return Ok((None, service.ports.clone()));
+    };
+    let primary = service
+        .ready_tcp
+        .and_then(std::num::NonZeroU16::new)
+        .context("missing crossfade ready_tcp")?;
+    let slot = if let Some(run) = existing {
+        let slot = run
+            .crossfade
+            .as_ref()
+            .context("stop and relaunch this service to enable crossfade")?;
+        ensure!(
+            (slot.port == primary && slot.next_port == other)
+                || (slot.port == other && slot.next_port == primary),
+            "crossfade ports changed; stop and relaunch the service"
+        );
+        slot.clone()
+    } else {
+        crate::crossfade::Instance {
+            service: name.to_owned(),
+            port: primary,
+            next_port: other,
+            family: String::new(),
+        }
+    };
+    let ports = [slot.port].into_iter().collect();
+    Ok((Some(slot), ports))
+}
+
+pub(crate) fn tcp_ready(
+    project: &Project,
+    run: &Run,
+    address: SocketAddr,
+    verify_owner: bool,
+) -> bool {
+    TcpStream::connect_timeout(&address, Duration::from_millis(150)).is_ok()
+        && (!verify_owner
+            || crate::endpoints::owns_port(project, run, address.port(), run.crossfade.is_some()))
 }
 pub fn down(project: &Project, name: &str, actor: Actor) -> Result<Vec<Run>> {
     let guard = project.exclusive()?;

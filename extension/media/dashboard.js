@@ -37,6 +37,7 @@ const words = {
   stop: ["Stop", "Остановить"],
   force: ["Force stop", "Завершить принудительно"],
   restart: ["Restart", "Перезапустить"],
+  crossfade: ["Crossfade", "Кроссфейд"],
   logs: ["Logs", "Журнал"],
   owner: ["Started by", "Запустил"],
   session: ["Session", "Сессия"],
@@ -283,6 +284,7 @@ function inspect() {
   }
   fact("task", n.task);
   fact("PID", n.run?.pid);
+  if (n.run?.crossfade) fact("TCP", n.run.crossfade.port);
   if (n.run?.owner) fact("owner", tr(n.run.owner));
   fact("session", n.run?.session);
   fact("reason", n.run?.reason);
@@ -316,7 +318,9 @@ function inspect() {
         ? [
             "logs",
             ...(["starting", "running"].includes(n.status)
-              ? ["restart", "stop", ...(n.run.shutdown ? ["force"] : [])]
+              ? [...(n.kind === "run" && n.run.crossfade ? [] : ["restart"]),
+                 ...(n.kind === "service" && n.status === "running" && n.run.crossfade ? ["crossfade"] : []),
+                 "stop", ...(n.run.shutdown ? ["force"] : [])]
               : n.status === "stopping" ? (n.run.shutdown ? ["force"] : [])
               : n.kind === "service"
                 ? ["start"]

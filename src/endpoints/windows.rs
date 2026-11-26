@@ -22,7 +22,7 @@ fn job_owners(project: &Project, run: &Run) -> Option<(LiveProcess, Vec<(u32, Li
     Some((supervisor, members))
 }
 
-pub(super) fn ports(project: &Project, runs: &[Run]) -> Ports {
+pub(super) fn ports(project: &Project, runs: &[Run], exclusive: Option<u16>) -> Ports {
     let mut owners: HashMap<u32, Vec<(usize, LiveProcess)>> = HashMap::new();
     let mut supervisors = HashMap::new();
     for (row, run) in runs.iter().enumerate().filter(|(_, run)| run.active()) {
@@ -42,15 +42,22 @@ pub(super) fn ports(project: &Project, runs: &[Run]) -> Ports {
     if owners.is_empty() {
         return found;
     }
-    let _ = listeners(|pid, port| {
+    let mut foreign = false;
+    let scanned = listeners(|pid, port| {
+        let mut owned = false;
         if let Some(runs) = owners.get(&pid) {
             for (row, process) in runs {
                 if process.alive().unwrap_or(false) {
+                    owned = true;
                     found.entry(*row).or_default().insert(port);
                 }
             }
         }
+        foreign |= exclusive == Some(port) && !owned;
     });
+    if exclusive.is_some() && (foreign || scanned.is_err()) {
+        return Ports::new();
+    }
     found.retain(|row, _| {
         supervisors
             .get(row)

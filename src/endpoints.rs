@@ -85,14 +85,22 @@ pub fn record_scope(dir: &std::path::Path) {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn ports(_: &Project, _: &[Run]) -> Ports {
+fn ports(_: &Project, _: &[Run], _: Option<u16>) -> Ports {
     Ports::new()
 }
 
 pub fn listening(project: &Project, run: &Run, port: u16) -> bool {
-    ports(project, std::slice::from_ref(run))
-        .get(&0)
-        .is_some_and(|ports| ports.contains(&port))
+    owns_port(project, run, port, false)
+}
+
+pub(crate) fn owns_port(project: &Project, run: &Run, port: u16, exclusive: bool) -> bool {
+    ports(
+        project,
+        std::slice::from_ref(run),
+        exclusive.then_some(port),
+    )
+    .get(&0)
+    .is_some_and(|ports| ports.contains(&port))
 }
 
 pub fn ps(
@@ -101,7 +109,7 @@ pub fn ps(
     targeted: bool,
     mut present: impl FnMut(&Run) -> Value,
 ) -> Vec<Value> {
-    let mut ports = ports(project, runs);
+    let mut ports = ports(project, runs, None);
     runs.iter()
         .enumerate()
         .map(|(index, run)| {

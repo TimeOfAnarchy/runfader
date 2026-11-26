@@ -101,7 +101,7 @@ fn socket_inode(fd: PathBuf) -> Option<u64> {
         .ok()
 }
 
-pub(super) fn ports(project: &Project, runs: &[Run]) -> Ports {
+pub(super) fn ports(project: &Project, runs: &[Run], exclusive: Option<u16>) -> Ports {
     let mut groups = HashMap::new();
     for (row, run) in runs.iter().enumerate().filter(|(_, run)| run.active()) {
         let Some(pid) = run.pid else { continue };
@@ -123,10 +123,14 @@ pub(super) fn ports(project: &Project, runs: &[Run]) -> Ports {
         return found;
     }
     let mut listeners = HashMap::new();
-    let _ = self::listeners(|inode, port| {
+    let mut unowned = std::collections::BTreeSet::new();
+    let scanned = self::listeners(|inode, port| {
+        if exclusive == Some(port) {
+            unowned.insert(inode);
+        }
         listeners.insert(inode, port);
     });
-    if listeners.is_empty() {
+    if listeners.is_empty() || (exclusive.is_some() && scanned.is_err()) {
         return found;
     }
     let Ok(processes) = fs::read_dir("/proc") else {
@@ -161,10 +165,14 @@ pub(super) fn ports(project: &Project, runs: &[Run]) -> Ports {
         let open: Vec<_> = entries
             .flatten()
             .filter_map(|entry| socket_inode(entry.path()))
-            .filter_map(|inode| listeners.get(&inode).copied())
+            .filter_map(|inode| listeners.get(&inode).map(|port| (inode, *port)))
             .collect();
         if !open.is_empty() && same_member(&pinned, &stat) {
-            found.entry(*row).or_default().extend(open);
+            let row = found.entry(*row).or_default();
+            for (inode, port) in open {
+                unowned.remove(&inode);
+                row.insert(port);
+            }
         }
     }
     for (_, (row, anchor)) in groups {
@@ -172,7 +180,11 @@ pub(super) fn ports(project: &Project, runs: &[Run]) -> Ports {
             found.remove(&row);
         }
     }
-    found
+    if unowned.is_empty() {
+        found
+    } else {
+        Ports::new()
+    }
 }
 
 fn same_member(path: &Path, original: &Stat) -> bool {

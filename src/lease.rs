@@ -10,6 +10,7 @@ pub enum Control {
     Stop,
     ForceStop,
     Restart,
+    Crossfade,
     Down,
 }
 

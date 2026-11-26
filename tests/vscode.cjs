@@ -297,6 +297,41 @@ exports.run = async () => {
       vscode.window.terminals.find((t) => t.name === 'Runfader · Color Log'),
     );
     viewer.dispose();
+    const slots = [require('node:net').createServer(), require('node:net').createServer()];
+    await Promise.all(slots.map(s => require('node:events').once(s.listen(0, '127.0.0.1'), 'listening')));
+    const [blue, green] = slots.map(s => s.address().port);
+    await Promise.all(slots.map(s => new Promise(resolve => s.close(resolve))));
+    const manifest = path.join(folder.uri.fsPath, 'runfader.json');
+    const config = JSON.parse(await fs.readFile(manifest, 'utf8'));
+    config.services.preview = {
+      argv: ['powershell.exe', '-NoProfile', '-Command',
+        '$s=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,[int]$env:PORT); $s.Start(); Start-Sleep 45'],
+      ready_tcp: blue, crossfade_port: green, shutdown: { force_after_ms: 0 },
+    };
+    await fs.writeFile(manifest, JSON.stringify(config));
+    const [first] = await cli('up', 'preview');
+    try {
+      const preview = await eventually(() => find(first.id, 'active'));
+      assert.match(api.provider.getTreeItem(preview).contextValue, /-crossfade-/);
+      await vscode.commands.executeCommand('runfader.crossfade', preview);
+      const active = await cli('ps', 'preview');
+      assert.notEqual(active.id, first.id);
+      assert.equal(active.crossfade.port, green);
+      assert.equal((await cli('wait', first.id)).status, 'stopped');
+      // Palette commands have no tree item. The only active run is preview.
+      const stop = vscode.commands.executeCommand('runfader.stop');
+      try {
+        await eventually(async () => {
+          await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
+          return (await cli('ps', active.id)).status === 'stopped';
+        });
+      } finally {
+        await vscode.commands.executeCommand('workbench.action.closeQuickOpen');
+        await stop;
+      }
+    } finally {
+      await cli('stop', 'preview', '--force');
+    }
     await cli(
       'run',
       '--name',

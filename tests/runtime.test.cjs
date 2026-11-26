@@ -113,6 +113,158 @@ function mcp(t, f) {
 const idle = [process.execPath, '-e', 'setInterval(()=>{},1000)'];
 const lifetimeEnv = { RUNFADER_STOP_GRACE_MS: '120' };
 
+async function fadeFixture(t) {
+  const net = require('node:net'), { once } = require('node:events');
+  const f = await fixture(t);
+  const sockets = [net.createServer(), net.createServer()];
+  await Promise.all(sockets.map(s => once(s.listen(0, '127.0.0.1'), 'listening')));
+  const [blue, green] = sockets.map(s => s.address().port);
+  await Promise.all(sockets.map(s => new Promise(resolve => s.close(resolve))));
+  const mark = (key, port) => fs.writeFile(path.join(f.root, key + port), '');
+  const wait = async check => {
+    const end = Date.now() + 8000;
+    while (Date.now() < end) {
+      const value = await check();
+      if (value) return value;
+      await pause(40);
+    }
+    throw Error('Timed out waiting for crossfade state');
+  };
+  const candidate = () => wait(async () => (await f.call('ps')).find(r =>
+    r.crossfade?.service === 'api' && !r.name && r.status === 'running'));
+  const hook = "require('node:fs').writeFileSync('drain'+process.env.PORT,process.env.RUNFADER_RUN_ID)";
+  const service = {
+    argv: [process.execPath, 'server.cjs'], ready_tcp: blue, crossfade_port: green,
+    shutdown: { argv: [process.execPath, '-e', hook], force_after_ms: 'never' },
+  };
+  await fs.writeFile(path.join(f.root, 'server.cjs'), `
+    const fs = require('node:fs'), net = require('node:net'), port = Number(process.env.PORT);
+    let server;
+    setInterval(() => {
+      if (fs.existsSync('crash'+port)) process.exit(17);
+      if (fs.existsSync('finish'+port)) process.exit();
+      if (!server && fs.existsSync('ready'+port)) {
+        server = net.createServer(c => { c.on('error', () => {}); c.end(String(process.pid)); });
+        server.listen(port, fs.existsSync('ipv6'+port) ? '::1' : '127.0.0.1');
+      }
+    }, 20);
+  `);
+  const manifest = services => fs.writeFile(path.join(f.root, 'runfader.json'), JSON.stringify({ services }));
+  await manifest({ api: service, dev: { depends_on: ['api'] } });
+  await mark('ready', blue);
+  return { ...f, blue, green, mark, wait, candidate, manifest, service };
+}
+
+test('crossfade keeps the old listener until readiness, transfers leases and groups and alternates ports', async t => {
+  const f = await fadeFixture(t), a = mcp(t, f), b = mcp(t, f);
+  await Promise.all([a.init(), b.init()]);
+  const [old] = await a.tool('up', { service: 'dev' });
+  await assert.rejects(b.tool('crossfade', { target: old.id }), /belongs to session/);
+  const swapping = b.tool('crossfade', { target: old.id, override_lease: true, reason: 'reload preview' });
+  const warm = await f.candidate();
+  assert.equal((await f.call('ps', 'api')).id, old.id);
+  const api = (await f.call('graph')).nodes.find(n => n.id === 'api');
+  assert.equal(api.run.id, old.id);
+  assert.deepEqual((await f.call('ps', old.id)).ports, [f.blue]);
+  await assert.rejects(f.call('restart', old.id), /being restarted/);
+  await assert.rejects(f.call('pin', warm.id), /warming up/);
+  await f.mark('ready', f.green);
+  const next = await swapping;
+  assert.equal(next.id, warm.id);
+  assert.equal(next.crossfade.port, f.green);
+  assert.equal(next.reason, 'reload preview');
+  assert.notEqual(next.owner, old.owner);
+  assert.equal((await f.call('ps', 'api')).id, next.id);
+  assert.equal((await f.call('run-task', 'api')).runs[0].id, next.id);
+  const before = await f.call('ps', old.id);
+  assert.equal(before.status, 'stopping');
+  assert.equal(before.lease_history[0].action, 'crossfade');
+  const drained = port => fs.readFile(path.join(f.root, 'drain' + port), 'utf8').catch(() => '');
+  assert.equal(await f.wait(() => drained(f.blue)), old.id);
+  await assert.rejects(f.call('crossfade', next.id), /reserved/);
+  await f.call('stop', old.id, '--force');
+  assert.ok(!(await f.call('prune', '--keep', '0', '--apply')).includes(old.id));
+  const last = await f.call('crossfade', next.id);
+  assert.equal(last.crossfade.port, f.blue);
+  assert.equal((await f.call('ps', 'api')).id, last.id);
+  await f.call('stop', next.id, '--force');
+  const closing = f.call('down', 'dev');
+  await f.wait(async () => (await drained(f.blue)) === last.id);
+  await f.mark('finish', f.blue);
+  assert.equal((await closing)[0].id, last.id);
+  assert.equal((await f.call('ps', last.id)).stop_method, 'graceful');
+});
+
+test('a pinned successor can restart normally while the previous port still drains', async t => {
+  const f = await fadeFixture(t);
+  const [old] = await f.call('up', 'dev');
+  await f.call('pin', old.id);
+  await f.manifest({ api: { ...f.service, shutdown: { force_after_ms: 0 } }, dev: { depends_on: ['api'] } });
+  await f.mark('ready', f.green);
+  const next = await f.call('crossfade', 'api');
+  assert.equal(next.pinned, true);
+  await assert.rejects(f.call('--agent', 'restart', next.id), /pinned/);
+  const restarted = await f.call('restart', next.id);
+  assert.equal(restarted.crossfade.port, f.green);
+  assert.equal(restarted.crossfade.family, restarted.id);
+  assert.equal((await f.call('ps', 'api')).id, restarted.id);
+  assert.equal((await f.call('ps', old.id)).status, 'stopping');
+  assert.equal((await f.call('down', 'dev'))[0].id, restarted.id);
+});
+
+test('crossfade rolls back on a late pin, a crashed candidate, or a disconnected requester', async t => {
+  const f = await fadeFixture(t), agent = mcp(t, f);
+  await agent.init();
+  const [started] = await agent.tool('up', { service: 'api' });
+  const old = await f.call('ps', started.id);
+  const blocked = assert.rejects(agent.tool('crossfade', { target: old.id }), /pinned/);
+  const warm = await f.candidate();
+  await f.call('pin', old.id);
+  await f.mark('ready', f.green);
+  await blocked;
+  assert.equal((await f.call('ps', warm.id)).status, 'stopped');
+  assert.equal((await f.call('ps', 'api')).pid, old.pid);
+  await f.call('unpin', old.id);
+  await fs.unlink(path.join(f.root, 'ready'+f.green));
+  const crash = assert.rejects(f.call('crossfade', 'api'), /candidate .*failed/);
+  await f.candidate();
+  await f.mark('crash', f.green);
+  await crash;
+  await fs.unlink(path.join(f.root, 'crash'+f.green));
+  const request = agent.tool('crossfade', { target: old.id }).catch(e => e.message);
+  const abandoned = await f.candidate();
+  await agent.crash();
+  await request;
+  const result = await f.call('wait', abandoned.id, '--timeout', '5');
+  assert.equal(result.status, 'stopped');
+  assert.equal((await f.call('ps', 'api')).pid, old.pid);
+});
+
+test('crossfade rejects configuration conflicts and an unrelated loopback listener during warm-up', async t => {
+  const f = await fadeFixture(t);
+  const dev = { depends_on: ['api', 'other'] };
+  await f.manifest({ dev, api: f.service, other: { argv: idle, ports: [f.green] } });
+  await assert.rejects(f.call('up', 'dev'), /port/i);
+  assert.deepEqual(await f.call('ps'), []);
+  await f.manifest({ api: { ...f.service, crossfade_port: f.blue } });
+  await assert.rejects(f.call('up', 'api'), /distinct/);
+  await f.manifest({ api: f.service });
+  const [old] = await f.call('up', 'api');
+  const failed = assert.rejects(f.call('crossfade', old.id), /did not become ready/);
+  const warm = await f.candidate();
+  const outsider = require('node:net').createServer(c => c.end()).listen(f.green, '127.0.0.1');
+  await require('node:events').once(outsider, 'listening');
+  try {
+    await f.mark('ipv6', f.green);
+    await f.mark('ready', f.green);
+    await failed;
+  } finally {
+    await new Promise(resolve => outsider.close(resolve));
+  }
+  assert.equal((await f.call('ps', warm.id)).status, 'stopped');
+  assert.equal((await f.call('ps', 'api')).pid, old.pid);
+});
+
 test('CLI and MCP share the live process map across groups, aliases and generations', async (t) => {
   const f = await fixture(t);
   const agent = mcp(t, f);

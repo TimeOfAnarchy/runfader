@@ -89,6 +89,22 @@ An optional `runfader.json` defines named commands and groups. Choose **Runfader
 
 `down dev` stops exclusively owned runs in reverse order. It keeps independently launched runs and services shared with another active group. An explicit restart transfers group ownership to the new generation. If startup fails partway, inspect the recorded runs and use `down` to stop the part that started.
 
+### Crossfade restart
+
+For a service that can safely run two copies, give it two different TCP ports in `runfader.json`. Its command must listen on the port supplied in the `PORT` environment variable.
+
+```json
+{
+  "services": {
+    "api": { "argv": ["node", "api.js"], "ready_tcp": 3100, "crossfade_port": 3101 }
+  }
+}
+```
+
+Launch with `runfader up api`. Select **Crossfade** on the running service, call MCP `crossfade` with `{"target":"api"}`, or run `runfader crossfade api`. On Windows and Linux, Runfader gives the successor up to ten seconds to open its own IPv4 loopback listener. On success the name and group memberships switch to the new run and the old run follows its shutdown rule. A failed attempt leaves the old run serving. Agent leases and human pins apply.
+
+The active port alternates on each crossfade. Read `crossfade.port` from the result or `ps api`. Clients that require a fixed public port need a separate router. Existing connections can finish according to the old service's shutdown behavior.
+
 ### Reserving TCP ports
 
 Declare the port numbers a process will bind in its service's `ports` array. For a one-off preview, use `runfader run --name preview --port 3000 -- npm run dev` or pass `"ports": [3000]` to MCP `run`, `run_task` or `up`. A group declares ports on its individual processes. Configure the underlying application to listen on the same ports.

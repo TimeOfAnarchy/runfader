@@ -27,6 +27,8 @@ pub enum Actor {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossfade: Option<crate::crossfade::Instance>,
     pub id: String,
     pub name: Option<String>,
     pub argv: Vec<String>,
@@ -91,6 +93,7 @@ pub struct LogPage {
 }
 #[derive(Clone)]
 pub struct Project {
+    pub crossfade_slot: Option<crate::crossfade::Instance>,
     pub client: Option<String>,
     pub owner: Option<String>,
     pub reason: Option<String>,
@@ -167,6 +170,9 @@ fn locked(file: &File) -> Result<bool> {
         Err(e) => Err(e.into()),
     }
 }
+pub(crate) fn lock_held(path: &Path) -> Result<bool> {
+    Ok(path.try_exists()? && locked(&lock_file(path)?)?)
+}
 pub fn check_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -215,6 +221,7 @@ impl Project {
             fs::set_permissions(&storage, fs::Permissions::from_mode(0o700))?;
         }
         Ok(Self {
+            crossfade_slot: None,
             root,
             cwd,
             storage,
@@ -269,6 +276,7 @@ impl Project {
         }
         run.cwd = crate::lifecycle::display_path(&run.cwd);
         run.log_path = crate::lifecycle::display_path(&run.log_path);
+        crate::crossfade::display_name(self, &mut run)?;
         Ok(run)
     }
     pub fn list(&self) -> Result<Vec<Run>> {
@@ -350,7 +358,11 @@ impl Project {
                 }
             }
         }
-        let ports = previous.map_or(&self.ports, |r| &r.reserved_ports);
+        let ports = if self.crossfade_slot.is_some() {
+            &self.ports
+        } else {
+            previous.map_or(&self.ports, |r| &r.reserved_ports)
+        };
         port_claims::acquire(self, ports, false)?;
         let use_lifetime = actor == Actor::Agent && previous.is_none() && self.lifetime.enabled();
         if use_lifetime {
@@ -369,7 +381,18 @@ impl Project {
             .context("invalid run directory")?
             .to_string_lossy()
             .into_owned();
+        let mut slot = self
+            .crossfade_slot
+            .clone()
+            .or_else(|| previous.and_then(|r| r.crossfade.clone()));
+        if let Some(slot) = &mut slot
+            && name.is_some()
+        {
+            slot.family.clone_from(&id);
+        }
+        let inherit_pin = (name.is_some() || slot.is_none()) && previous.is_some_and(|r| r.pinned);
         let run = Run {
+            crossfade: slot,
             id: id.clone(),
             name,
             argv,
@@ -398,7 +421,7 @@ impl Project {
             ended_ms: None,
             stopped_by: None,
             error: None,
-            pinned: previous.is_some_and(|r| r.pinned),
+            pinned: inherit_pin,
         };
         if use_lifetime {
             self.lifetime.save(&dir)?;
@@ -503,6 +526,12 @@ impl Project {
             run.error = Some(format!("{error:#}"));
         }
         run.ended_ms = Some(now());
+        if run.crossfade.is_some()
+            && run.name.is_none()
+            && let Err(error) = crate::crossfade::display_name(self, &mut run)
+        {
+            eprintln!("Runfader handoff on exit: {error:#}");
+        }
         // Keep receipt retirement and final status publication under the same
         // project guard so restarts observe a consistent generation boundary.
         let _group_guard = match &result {
@@ -525,7 +554,11 @@ impl Project {
         let lifetime = crate::lifetime::Lifetime::load(dir)?;
         // Keep the name exclusive even if a launching client dies before the
         // supervisor has acknowledged startup and releases the project lock.
-        let _name_guard = if let Some(name) = &run.name {
+        let slot_name = run
+            .crossfade
+            .as_ref()
+            .map(|s| format!("{}:{}", s.service, s.port));
+        let _name_guard = if let Some(name) = slot_name.as_ref().or(run.name.as_ref()) {
             let key = format!("{:x}", Sha256::digest(name.as_bytes()));
             let lock = lock_file(&self.storage.join(format!("name-{key}.lock")))?;
             lock.try_lock()
@@ -569,6 +602,9 @@ impl Project {
             if let Some(env) = &snapshot {
                 crate::environment::apply(cmd, env);
             }
+            if let Some(slot) = &run.crossfade {
+                cmd.env("PORT", slot.port.to_string());
+            }
         });
         #[cfg(windows)]
         {
@@ -593,9 +629,20 @@ impl Project {
         let mut auto_stopped = false;
         let mut next_expiry_check = started;
         let mut reported_expiry_error = false;
+        let mut next_route_check = started;
         let monitor = (|| -> Result<()> {
             write_json(&dir.join("state.json"), run)?;
             loop {
+                if run.crossfade.is_some() && Instant::now() >= next_route_check {
+                    next_route_check = Instant::now() + Duration::from_millis(350);
+                    if let Err(e) = crate::crossfade::tick(self, dir, run, started) {
+                        // Keep serving through transient storage errors.
+                        if !reported_expiry_error {
+                            eprintln!("Runfader handoff: {e:#}");
+                        }
+                        reported_expiry_error = true;
+                    }
+                }
                 if dir.join("stop.json").is_file() || dir.join("force.json").is_file() {
                     StopContext {
                         dir,
@@ -662,6 +709,10 @@ impl Project {
     pub fn pin(&self, target: &str, on: bool) -> Result<Run> {
         let _guard = self.exclusive()?;
         let mut run = self.resolve(target)?;
+        ensure!(
+            run.crossfade.is_none() || run.name.is_some() || !run.active(),
+            "candidate is still warming up"
+        );
         let path = self.dir(&run.id)?.join("pinned");
         if on {
             File::create(path)?;
@@ -680,7 +731,7 @@ impl Project {
     }
     pub(crate) fn transitioning(&self, run: &Run) -> Result<bool> {
         let path = self.dir(&run.id)?.join("transition.lock");
-        Ok(path.exists() && locked(&lock_file(&path)?)?)
+        lock_held(&path)
     }
     pub(crate) fn check_available(&self, run: &Run) -> Result<()> {
         ensure!(
@@ -766,6 +817,10 @@ impl Project {
     pub fn restart(&self, target: &str, actor: Actor) -> Result<Run> {
         let guard = self.exclusive()?;
         let run = self.resolve(target)?;
+        ensure!(
+            run.crossfade.is_none() || run.name.is_some(),
+            "restart the named service instead of an unpublished candidate"
+        );
         self.authorize(&run, actor, Control::Restart)?;
         let _transition = self.transition_guard(&run)?;
         if let Some(name) = &run.name {
@@ -798,7 +853,7 @@ impl Project {
             Some(&old),
             policy,
         )?;
-        crate::services::transfer(self, &old.id, &next.id)?;
+        crate::services::transfer(self, &old.id, &next)?;
         Ok(next)
     }
     pub fn wait(&self, target: &str, seconds: u64) -> Result<Run> {

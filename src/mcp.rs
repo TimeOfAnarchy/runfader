@@ -99,6 +99,12 @@ fn tools() -> Vec<Value> {
         &["target"],
     );
     add(
+        "crossfade",
+        "Warm the named service on its configured alternate PORT. After its own TCP listener passes readiness, switch the run name and group ownership and request graceful shutdown of the predecessor. The returned run reports the new port. Only for services launched with ready_tcp and crossfade_port. Pins and session leases apply.",
+        json!({"target":string,"reason":reason,"override_lease":override_lease}),
+        &["target"],
+    );
+    add(
         "restart",
         "Stop this run and launch a new generation. Human pins apply.",
         json!({"target":string,"reason":reason,"override_lease":override_lease}),
@@ -164,6 +170,9 @@ fn brief(run: &Run) -> Value {
     }
     if !run.reserved_ports.is_empty() {
         row["reserved_ports"] = json!(run.reserved_ports);
+    }
+    if let Some(slot) = &run.crossfade {
+        row["crossfade"] = json!(slot);
     }
     if let Some(reason) = &run.reason {
         row["reason"] = json!(reason);
@@ -342,14 +351,21 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
                 crate::lease::Control::stop(force),
             )?)
         }
-        "restart" => {
+        "restart" | "crossfade" => {
             ensure!(
                 args.as_object().is_some_and(|fields| fields
                     .keys()
                     .all(|k| matches!(k.as_str(), "target" | "reason" | "override_lease"))),
-                "unexpected restart argument"
+                "unexpected {name} argument"
             );
-            brief(&control_options(project, args)?.restart(param("target")?, agent)?)
+            let project = control_options(project, args)?;
+            let target = param("target")?;
+            let run = if name == "crossfade" {
+                project.crossfade(target, agent)?
+            } else {
+                project.restart(target, agent)?
+            };
+            brief(&run)
         }
         "map" => {
             ensure!(
@@ -455,7 +471,12 @@ pub fn serve(mut project: Project) -> Result<()> {
                                     workers.retain(|(_, job)| !job.is_finished());
                                     let waiting = matches!(
                                         name,
-                                        "wait" | "wait_for" | "wait_any" | "restart" | "down"
+                                        "wait"
+                                            | "wait_for"
+                                            | "wait_any"
+                                            | "restart"
+                                            | "crossfade"
+                                            | "down"
                                     );
                                     if workers.len() >= 32
                                         || (waiting

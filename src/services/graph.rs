@@ -38,7 +38,7 @@ fn details(run: &Run) -> Value {
         "owner": run.client.as_ref().map_or_else(|| json!(run.actor), |s| json!(s)),
         "session": run.owner, "reason": run.reason, "exit": run.exit_code,
         "pinned": run.pinned, "started": run.created_ms, "stoppingSince": run.stop_requested_ms,
-        "shutdown": run.shutdown, "error": run.error
+        "shutdown": run.shutdown, "error": run.error, "crossfade": run.crossfade
     });
     row.as_object_mut()
         .unwrap()
@@ -47,6 +47,9 @@ fn details(run: &Run) -> Value {
 }
 
 fn standalone(run: &Run) -> Value {
+    if let Some(slot) = &run.crossfade {
+        return json!({"id":format!("@{}",run.id), "label":format!("{} · :{}",slot.service,slot.port), "kind":"run","status":run.status,"run":details(run)});
+    }
     let label = if run.argv.first().is_some_and(|s| s == crate::task::MARKER) {
         run.argv.get(2).cloned()
     } else {

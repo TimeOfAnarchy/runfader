@@ -1,4 +1,5 @@
 mod catalog;
+mod crossfade;
 mod endpoints;
 mod environment;
 mod lease;
@@ -118,6 +119,8 @@ enum Action {
     StopAgentRuns,
     /// Start a new generation using the original arguments and directory.
     Restart { target: String },
+    /// Warm up a configured service on its alternate TCP port, then retire the old run.
+    Crossfade { target: String },
     /// Reserve a run for human control.
     Pin { target: String },
     /// Restore agent controls.
@@ -169,9 +172,12 @@ fn execute() -> Result<()> {
         anyhow::ensure!(
             matches!(
                 cli.action,
-                Action::Stop { .. } | Action::Restart { .. } | Action::Down { .. }
+                Action::Stop { .. }
+                    | Action::Restart { .. }
+                    | Action::Crossfade { .. }
+                    | Action::Down { .. }
             ),
-            "--override-lease applies to stop, restart and down"
+            "--override-lease applies to stop, restart, crossfade and down"
         );
         project.override_lease = true;
     }
@@ -184,6 +190,7 @@ fn execute() -> Result<()> {
                     | Action::Task { .. }
                     | Action::Up { .. }
                     | Action::Restart { .. }
+                    | Action::Crossfade { .. }
                     | Action::Stop { .. }
                     | Action::Down { .. }
             ),
@@ -292,6 +299,7 @@ fn execute() -> Result<()> {
             json!({ "requested": requested })
         }
         Action::Restart { target } => json!(project.restart(&target, actor)?),
+        Action::Crossfade { target } => json!(project.crossfade(&target, actor)?),
         Action::Pin { target } => {
             anyhow::ensure!(!cli.agent, "only humans can pin runs");
             json!(project.pin(&target, true)?)

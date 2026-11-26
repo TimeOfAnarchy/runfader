@@ -167,7 +167,7 @@ function activate(context) {
                 if (
                   !file ||
                   (event === 'rename' && file === base && base.startsWith('r-')) ||
-                  ['state.json', 'stop.json', 'force.json', 'pinned', 'groups.json'].includes(base)
+                  ['state.json', 'stop.json', 'force.json', 'handoff.json', 'pinned', 'groups.json'].includes(base)
                 )
                   schedule();
                 if (
@@ -346,6 +346,7 @@ function activate(context) {
         'run-' +
         (r.status === 'stopping' ? 'stopping' : live ? 'live' : 'finished') +
         (live && r.shutdown ? '-force' : '') +
+        (r.crossfade && r.name && r.status === 'running' ? '-crossfade' : '') +
         '-' +
         (r.pinned ? 'pinned' : 'free');
       row.command = {
@@ -591,14 +592,29 @@ function activate(context) {
     await refresh();
     await showLog({ folder, run });
   });
-  for (const command of ['stop', 'forceStop', 'restart', 'pin', 'unpin']) {
+  for (const command of ['stop', 'forceStop', 'restart', 'crossfade', 'pin', 'unpin']) {
     register(command, async (item) => {
+      if (!item?.run && (command === 'stop' || command === 'forceStop' || command === 'crossfade')) {
+        const folder = await pickFolder();
+        if (!folder) return;
+        const runs = (await cli(folder, 'ps')).filter(r => command === 'crossfade'
+          ? r.crossfade && r.name && r.status === 'running'
+          : isLive(r.status) && (command === 'forceStop' ? r.shutdown : r.status !== 'stopping'));
+        if (!runs.length) {
+          vscode.window.showInformationMessage(ui('No matching active runs.', 'Нет подходящих активных запусков.'));
+          return;
+        }
+        item = await vscode.window.showQuickPick(runs.map(run => ({
+          label: runLabel(run), description: run.id, folder, run,
+        })), { title: command === 'crossfade' ? 'Crossfade · ' + folder.name
+          : (command === 'forceStop' ? ui('Force stop', 'Завершить принудительно') : ui('Stop', 'Остановить')) + ' · ' + folder.name });
+      }
       if (!item?.run) return;
       const run = command === 'stop' || command === 'forceStop'
         ? await cli(item.folder, 'stop', item.run.id, '--no-wait', ...(command === 'forceStop' ? ['--force'] : []))
         : await cli(item.folder, command, item.run.id);
       await refresh();
-      if (command === 'restart' && logSession?.follow && logSession.id === item.run.id)
+      if ((command === 'restart' || command === 'crossfade') && logSession?.follow && logSession.id === item.run.id)
         await showLog({ folder: item.folder, run });
     });
   }

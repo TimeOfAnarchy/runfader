@@ -72,7 +72,7 @@ function dashboards(context, { cli, choose, stopAgentRuns, log, refresh, report 
           if (msg.action === "logs") return await log({ folder, run: await cli(folder, "ps", id) });
           if (msg.action === "force" || msg.action === "stop")
             await cli(folder, "stop", id, "--no-wait", ...(msg.action === "force" ? ["--force"] : []));
-          else if (msg.action === "restart") await cli(folder, "restart", id);
+          else if (msg.action === "restart" || msg.action === "crossfade") await cli(folder, msg.action, id);
           else return;
         }
         await refresh();

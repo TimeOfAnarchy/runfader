@@ -30,12 +30,17 @@ impl Project {
         let cached = fs::read(&file)
             .ok()
             .and_then(|v| serde_json::from_slice::<Pointer>(&v).ok());
-        let old = cached
+        let mut old = cached
             .as_ref()
             .and_then(|c| c.id.as_deref())
             .and_then(|id| self.dir(id).ok())
             .and_then(|d| self.read_run(&d).ok())
             .filter(|r| r.name.as_deref() == Some(name));
+        if let Some(run) = &old
+            && let Some(current) = crate::crossfade::successor(self, run)?
+        {
+            old = Some(current);
+        }
         if cached
             .as_ref()
             .is_some_and(|p| p.revision == stamp && (p.id.is_none() || old.is_some()))
@@ -113,9 +118,17 @@ impl Project {
         if apply {
             self.clear_retired()?;
         }
-        let claims = crate::services::protected(self)?;
+        let mut claims = crate::services::protected(self)?;
+        let runs = self.list()?;
+        for run in &runs {
+            if (run.active() || run.status == "lost")
+                && let Some(slot) = &run.crossfade
+            {
+                claims.insert(slot.family.clone());
+            }
+        }
         let mut candidates = vec![];
-        for run in self.list()? {
+        for run in runs {
             if !matches!(run.status.as_str(), "exited" | "failed" | "stopped")
                 || run.pinned
                 || protected == Some(run.id.as_str())

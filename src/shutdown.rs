@@ -78,6 +78,9 @@ fn hook(
         if let Some(env) = env {
             crate::environment::apply(cmd, env);
         }
+        if let Some(slot) = &run.crossfade {
+            cmd.env("PORT", slot.port.to_string());
+        }
         cmd.env("RUNFADER_RUN_ID", &run.id)
             .env("RUNFADER_PID", run.pid.unwrap().to_string());
         #[cfg(unix)]

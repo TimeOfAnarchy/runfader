@@ -2,7 +2,7 @@
   "name": "runfader",
   "displayName": "Runfader — Agent Task Console",
   "description": "See and control the local processes started by developers and coding agents.",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "icon": "media/runfader.png",
   "publisher": "timeofanarchy",
   "license": "UNLICENSED",
@@ -144,6 +144,11 @@
         "icon": "$(debug-stop)"
       },
       {
+        "command": "runfader.crossfade",
+        "title": "Crossfade to Alternate Port",
+        "category": "Runfader"
+      },
+      {
         "command": "runfader.restart",
         "title": "Restart Run",
         "category": "Runfader",
@@ -236,6 +241,11 @@
           "command": "runfader.forceStop",
           "when": "view == runfader.runs && viewItem =~ /^run-(live|stopping)-force/",
           "group": "control@2"
+        },
+        {
+          "command": "runfader.crossfade",
+          "when": "view == runfader.runs && viewItem =~ /-crossfade-/",
+          "group": "control@4"
         },
         {
           "command": "runfader.restart",
