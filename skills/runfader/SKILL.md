@@ -11,6 +11,8 @@ For a requested crossfade, check the service's `crossfade` field, call MCP `cros
 
 Find a project task with `list_tasks` and a short `query`. Use its exact name in `run_task` and supply any declared `inputs` or required `file`. Use the returned run IDs for logs and waits. The CLI fallback is `runfader --agent --json list-tasks --query TEXT` followed by `runfader --agent --json run-task NAME`.
 
+During group startup, `ps` shows services that are already running. To cancel a service that is waiting for its TCP port, call `stop` with its run ID. If startup ends early, use `down` with the group name to release its remaining services.
+
 For CLI-only clients, start in the project root. Use `runfader --agent --json ps` to find runs and `runfader --agent --json restart NAME` for a requested restart. Use `plan GROUP` to inspect configured dependencies and `up GROUP` to launch them. For an ad hoc background command, use `run --name NAME -- PROGRAM ARG...`.
 
 Use the returned run ID when waiting or reading logs. With MCP, request more bytes only when the short tail misses a relevant event. Continue from `next_cursor` on the same run. Report its name and exit status so the developer can find it in the panel.

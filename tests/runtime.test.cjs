@@ -265,6 +265,80 @@ test('crossfade rejects configuration conflicts and an unrelated loopback listen
   assert.equal((await f.call('ps', 'api')).pid, old.pid);
 });
 
+test('MCP rejects unknown control arguments before touching a live run', async t => {
+  const f = await fixture(t), agent = mcp(t, f);
+  await agent.init();
+  const run = await agent.tool('run', { argv: idle });
+  await assert.rejects(agent.tool('stop', { target: run.id, frce: true }), /frce/);
+  await assert.rejects(agent.tool('ps', []), /object/);
+  assert.equal((await f.call('ps', run.id)).status, 'running');
+});
+
+test('catalog leaf reuse checks updated arguments and cwd without acquiring ownership', async t => {
+  const f = await fixture(t), agent = mcp(t, f);
+  await agent.init();
+  const save = service => fs.writeFile(path.join(f.root, 'runfader.json'), JSON.stringify({ services: { api: service } }));
+  const run = await f.call('run', '--name', 'api', '--', ...idle);
+  await save({ argv: idle });
+  assert.equal((await agent.tool('run_task', { name: 'api' })).runs[0].id, run.id);
+  await save({ argv: [process.execPath, '-v'] });
+  await assert.rejects(agent.tool('run_task', { name: 'api' }), /different command or directory/);
+  await fs.mkdir(path.join(f.root, 'other'));
+  await save({ argv: idle, cwd: 'other' });
+  await assert.rejects(f.call('run-task', 'api'), /different command or directory/);
+  assert.deepEqual(await f.call('groups'), []);
+});
+
+test('readiness waits allow control and preserve claims from other groups', async t => {
+  const f = await fadeFixture(t);
+  await fs.unlink(path.join(f.root, 'ready' + f.blue));
+  await f.manifest({ api: f.service, dep: { argv: idle }, worker: { argv: idle, depends_on: ['dep', 'api'] },
+    other: { depends_on: ['dep'] } });
+  const start = f.call('up', 'worker').then(() => 'ready', e => e.message);
+  await f.wait(async () => (await f.call('ps')).find(r => r.name === 'api'));
+  await f.call('up', 'other');
+  await f.call('stop', 'dep', '--force');
+  await f.mark('ready', f.blue);
+  assert.match(await start, /dep.*(stopped|changed)/);
+  assert.ok(!(await f.call('ps')).some(r => r.name === 'worker'));
+  assert.deepEqual((await f.call('groups')).sort(), ['other', 'worker']);
+});
+
+test('a warming run can be stopped before its readiness timeout', async t => {
+  const f = await fadeFixture(t);
+  await fs.unlink(path.join(f.root, 'ready' + f.blue));
+  const start = f.call('up', 'dev').then(() => 'ready', e => e.message);
+  const run = await f.wait(async () => (await f.call('ps')).find(r => r.name === 'api'));
+  await f.call('stop', run.id, '--force');
+  assert.match(await start, /before readiness/);
+});
+
+test('concurrent group starts converge, preserve shared receipts and leave room for MCP status', async t => {
+  const f = await fadeFixture(t), agent = mcp(t, f);
+  await agent.init();
+  await fs.unlink(path.join(f.root, 'ready' + f.blue));
+  await f.manifest({ api: f.service, worker: { argv: idle, depends_on: ['api'] }, other: { depends_on: ['api'] } });
+  const starts = Promise.allSettled(Array.from({ length: 16 }, () => agent.tool('up', { service: 'worker' })));
+  const shared = f.call('up', 'other');
+  const warming = await f.wait(async () => (await agent.tool('ps', { active_only: true })).find(r => r.name === 'api'));
+  try {
+    await f.call('pin', warming.id);
+    await assert.rejects(agent.tool('run_task', { name: 'worker' }), /Too many concurrent requests/);
+  } finally {
+    await f.mark('ready', f.blue);
+  }
+  const [api] = await shared;
+  assert.equal(api.pinned, true);
+  const results = (await starts).map(result => {
+    assert.equal(result.status, 'fulfilled', result.reason?.message);
+    return result.value;
+  });
+  assert.ok(results.every(([dep, worker]) => dep.id === api.id && dep.pinned && worker.id === results[0][1].id));
+  assert.deepEqual(await f.call('groups'), ['other', 'worker']);
+  assert.deepEqual((await f.call('down', 'worker')).map(r => r.name), ['worker']);
+  assert.equal((await f.call('ps', api.id)).status, 'running');
+});
+
 test('CLI and MCP share the live process map across groups, aliases and generations', async (t) => {
   const f = await fixture(t);
   const agent = mcp(t, f);

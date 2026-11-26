@@ -13,6 +13,16 @@ const ru = vscode.env.language.startsWith('ru');
 const ui = (en, translated) => (ru ? translated : en);
 const pickTitle = ui('Run a task…', 'Запустить задачу…');
 const mapTitle = ui('Process map', 'Карта процессов');
+const runActions = {
+  stop: [ui('Stop', 'Остановить'), r => ['starting', 'running', 'lost'].includes(r.status)],
+  forceStop: [ui('Force stop', 'Завершить принудительно'), r => isLive(r.status) && r.shutdown],
+  restart: [ui('Restart', 'Перезапустить'), (r, latest) => latest && (!r.crossfade || r.name)],
+  crossfade: [ui('Crossfade', 'Кроссфейд'), (r, latest) => latest && r.crossfade && r.name && r.status === 'running'],
+  pin: [ui('Pin', 'Закрепить'), r => !r.pinned && (!r.crossfade || r.name || !isLive(r.status))],
+  unpin: [ui('Unpin', 'Открепить'), r => r.pinned],
+  logs: [ui('Open run log', 'Открыть журнал')],
+  logsColor: [ui('Open color log', 'Открыть цветной журнал')],
+};
 const historyTime = new Intl.DateTimeFormat(vscode.env.language, {
   day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
 });
@@ -370,6 +380,27 @@ function activate(context) {
       ? folders[0]
       : vscode.window.showWorkspaceFolderPick();
   }
+  async function pickRun(command) {
+    const folder = await pickFolder();
+    if (!folder) return;
+    const names = new Set();
+    const items = [];
+    const [title, accepts] = runActions[command];
+    for (const run of await cli(folder, 'ps')) {
+      const latest = !run.name || !names.has(run.name);
+      if (run.name) names.add(run.name);
+      if (accepts && !accepts(run, latest)) continue;
+      items.push({
+        label: runLabel(run), description: run.status + ' · ' + run.id,
+        folder, run, history: !isLive(run.status),
+      });
+    }
+    if (!items.length) {
+      vscode.window.showInformationMessage(ui('No matching runs.', 'Нет подходящих запусков.'));
+      return;
+    }
+    return vscode.window.showQuickPick(items, { title: title + ' · ' + folder.name, matchOnDescription: true });
+  }
   function queueLog(session) {
     session.dirty = true;
     if (session.timer || session.reading || closed) return;
@@ -554,8 +585,9 @@ function activate(context) {
     configWatcher.onDidCreate(schedule),
     configWatcher.onDidDelete(schedule),
   );
-  register('logs', showLog);
-  register('logsColor', (item) => showLog(item, { color: true }));
+  for (const command of ['logs', 'logsColor']) {
+    register(command, async item => showLog(item?.run ? item : await pickRun(command), { color: command === 'logsColor' }));
+  }
   register('configure', async () => {
     const folder = await pickFolder();
     if (!folder) return;
@@ -594,21 +626,7 @@ function activate(context) {
   });
   for (const command of ['stop', 'forceStop', 'restart', 'crossfade', 'pin', 'unpin']) {
     register(command, async (item) => {
-      if (!item?.run && (command === 'stop' || command === 'forceStop' || command === 'crossfade')) {
-        const folder = await pickFolder();
-        if (!folder) return;
-        const runs = (await cli(folder, 'ps')).filter(r => command === 'crossfade'
-          ? r.crossfade && r.name && r.status === 'running'
-          : isLive(r.status) && (command === 'forceStop' ? r.shutdown : r.status !== 'stopping'));
-        if (!runs.length) {
-          vscode.window.showInformationMessage(ui('No matching active runs.', 'Нет подходящих активных запусков.'));
-          return;
-        }
-        item = await vscode.window.showQuickPick(runs.map(run => ({
-          label: runLabel(run), description: run.id, folder, run,
-        })), { title: command === 'crossfade' ? 'Crossfade · ' + folder.name
-          : (command === 'forceStop' ? ui('Force stop', 'Завершить принудительно') : ui('Stop', 'Остановить')) + ' · ' + folder.name });
-      }
+      if (!item?.run) item = await pickRun(command);
       if (!item?.run) return;
       const run = command === 'stop' || command === 'forceStop'
         ? await cli(item.folder, 'stop', item.run.id, '--no-wait', ...(command === 'forceStop' ? ['--force'] : []))
@@ -624,14 +642,7 @@ function activate(context) {
       if (!folder) return;
       const names =
         verb === 'up'
-          ? Object.keys(
-              JSON.parse(
-                await fs.promises.readFile(
-                  path.join(folder.uri.fsPath, 'runfader.json'),
-                  'utf8',
-                ),
-              ).services,
-            )
+          ? (await listTasks(folder)).map(entry => entry.service).filter(Boolean)
           : await cli(folder, 'groups');
       if (!names.length) {
         vscode.window.showInformationMessage('No groups available.');

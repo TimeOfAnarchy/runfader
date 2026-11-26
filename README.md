@@ -87,6 +87,8 @@ An optional `runfader.json` defines named commands and groups. Choose **Runfader
 
 `runfader plan dev` prints dependency order without starting services. `up dev` starts missing commands and reuses matching active runs. A service can set `cwd` relative to the project. The optional `ready_tcp` check waits up to ten seconds for a listener on IPv4 loopback. When the service reserves that port, Windows and Linux also verify that its process tree owns the listener. Without a probe, dependents proceed when the executable has started.
 
+You can inspect or stop individual runs while a group waits for readiness. Before launching dependents, Runfader checks that the same prerequisites are still available. Reopening an active service from the task picker or MCP catalog checks its command, working directory and requested ports.
+
 `down dev` stops exclusively owned runs in reverse order. It keeps independently launched runs and services shared with another active group. An explicit restart transfers group ownership to the new generation. If startup fails partway, inspect the recorded runs and use `down` to stop the part that started.
 
 ### Crossfade restart
@@ -137,6 +139,8 @@ An agent or developer can add an optional `runfader.map.json` beside the manifes
 
 ### Stopping a service
 
+To stop one process in VS Code, choose **Runfader: Stop Run** from the Command Palette and select its run. The stop button on a sidebar row targets that exact run. Starting the parent group again also starts missing dependencies.
+
 **Stop** asks a service to shut down. The panel shows **Stopping…**, elapsed time and live logs. MCP `stop` returns the run ID and current status immediately. Use `wait` on that ID for completion. **Force stop** terminates the process tree, including a pending shutdown command. In MCP use `stop` with `{"target":"RUN_ID","force":true}`. Both actions respect human pins. The CLI waits for completion by default. Use `runfader stop RUN_ID --no-wait` to return immediately, or add `--force` to terminate the tree.
 
 A file watcher can use the default rule. Its supervisor sends Ctrl+C in its private Windows console or SIGTERM to the Unix process group, gives the tree up to three seconds to exit, then terminates any remaining processes. A worker can use the same signal and finish its current job with unlimited time.
@@ -171,7 +175,9 @@ With stable Rust (MSVC target), Visual Studio C++ build tools and Node.js 22 ava
 
 ~~~powershell
 cargo build --release --locked
+cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
 node --test "tests/*.test.cjs"
 ./scripts/package.ps1
 ./scripts/test-extension.ps1

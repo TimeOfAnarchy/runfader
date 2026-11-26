@@ -318,16 +318,20 @@ exports.run = async () => {
       assert.notEqual(active.id, first.id);
       assert.equal(active.crossfade.port, green);
       assert.equal((await cli('wait', first.id)).status, 'stopped');
-      // Palette commands have no tree item. The only active run is preview.
-      const stop = vscode.commands.executeCommand('runfader.stop');
-      try {
-        await eventually(async () => {
-          await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
-          return (await cli('ps', active.id)).status === 'stopped';
-        });
-      } finally {
-        await vscode.commands.executeCommand('workbench.action.closeQuickOpen');
-        await stop;
+      // Palette commands receive no tree item. The newest eligible run is preview.
+      for (const [command, done] of [
+        ['pin', r => r.pinned], ['unpin', r => !r.pinned], ['stop', r => r.status === 'stopped'],
+      ]) {
+        const action = vscode.commands.executeCommand('runfader.' + command);
+        try {
+          await eventually(async () => {
+            await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
+            return done(await cli('ps', active.id));
+          });
+        } finally {
+          await vscode.commands.executeCommand('workbench.action.closeQuickOpen');
+          await action;
+        }
       }
     } finally {
       await cli('stop', 'preview', '--force');

@@ -352,12 +352,6 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
             )?)
         }
         "restart" | "crossfade" => {
-            ensure!(
-                args.as_object().is_some_and(|fields| fields
-                    .keys()
-                    .all(|k| matches!(k.as_str(), "target" | "reason" | "override_lease"))),
-                "unexpected {name} argument"
-            );
             let project = control_options(project, args)?;
             let target = param("target")?;
             let run = if name == "crossfade" {
@@ -367,22 +361,10 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
             };
             brief(&run)
         }
-        "map" => {
-            ensure!(
-                args.as_object().is_some_and(|a| a.is_empty()),
-                "map takes no arguments"
-            );
-            services::graph::snapshot(project)?
-        }
+        "map" => services::graph::snapshot(project)?,
         "plan" => json!(services::plan(project, param("service")?)?),
         "up" => {
-            let (project, fields) = launch_options(project, args, session)?;
-            ensure!(
-                fields
-                    .as_object()
-                    .is_some_and(|f| f.len() == 1 && f.contains_key("service")),
-                "expected service and launch options"
-            );
+            let (project, _) = launch_options(project, args, session)?;
             json!(
                 services::up(&project, param("service")?, agent)?
                     .iter()
@@ -401,6 +383,20 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
 }
 fn error(id: &Value, code: i32, msg: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}})
+}
+fn validate_fields(tool: &Value, args: &Value) -> Result<()> {
+    let fields = args
+        .as_object()
+        .context("tool arguments must be an object")?;
+    let allowed = &tool["inputSchema"]["properties"];
+    if let Some(key) = fields.keys().find(|key| allowed.get(key).is_none()) {
+        let name = tool["name"].as_str().unwrap_or_default();
+        if allowed.as_object().is_some_and(|p| p.is_empty()) {
+            bail!("{name} takes no arguments");
+        }
+        bail!("unknown {name} argument: {key}");
+    }
+    Ok(())
 }
 fn launch_session(
     session: &mut Option<Session>,
@@ -425,6 +421,7 @@ pub fn serve(mut project: Project) -> Result<()> {
     getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("creating MCP session ID: {e}"))?;
     project.owner = Some(format!("mcp-{:032x}", u128::from_be_bytes(nonce)));
     let mut workers: Vec<(bool, std::thread::JoinHandle<Result<()>>)> = Vec::new();
+    let specs = tools();
     let mut initialized = false;
     let mut session = None;
     for line in io::stdin().lock().lines() {
@@ -460,14 +457,12 @@ pub fn serve(mut project: Project) -> Result<()> {
                         }
                         Some("ping") => Ok(json!({})),
                         _ if !initialized => Err((-32002, "Initialize first")),
-                        Some("tools/list") => Ok(json!({"tools":tools()})),
+                        Some("tools/list") => Ok(json!({"tools":specs})),
                         Some("tools/call") => {
                             if let Some(name) = req["params"]["name"].as_str() {
                                 let args =
                                     req["params"].get("arguments").cloned().unwrap_or(json!({}));
-                                if !tools().iter().any(|t| t["name"] == name) {
-                                    Err((-32602, "Unknown tool"))
-                                } else {
+                                if let Some(spec) = specs.iter().find(|t| t["name"] == name) {
                                     workers.retain(|(_, job)| !job.is_finished());
                                     let waiting = matches!(
                                         name,
@@ -477,6 +472,10 @@ pub fn serve(mut project: Project) -> Result<()> {
                                             | "restart"
                                             | "crossfade"
                                             | "down"
+                                            | "up"
+                                            | "run"
+                                            | "run_task"
+                                            | "list_tasks"
                                     );
                                     if workers.len() >= 32
                                         || (waiting
@@ -487,7 +486,9 @@ pub fn serve(mut project: Project) -> Result<()> {
                                         )
                                     } else {
                                         let launch_session =
-                                            launch_session(&mut session, &project, name, &args);
+                                            validate_fields(spec, &args).and_then(|()| {
+                                                launch_session(&mut session, &project, name, &args)
+                                            });
                                         let project = project.clone();
                                         let name = name.to_owned();
                                         let id = id.clone();
@@ -507,6 +508,8 @@ pub fn serve(mut project: Project) -> Result<()> {
                                         workers.push((waiting, worker));
                                         continue;
                                     }
+                                } else {
+                                    Err((-32602, "Unknown tool"))
                                 }
                             } else {
                                 Err((-32602, "Expected tool name"))

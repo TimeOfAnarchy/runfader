@@ -161,12 +161,17 @@ pub fn restart_policy(project: &Project, run: &Run) -> Result<Option<Shutdown>> 
     Ok(saved)
 }
 
-fn group_guard(project: &Project, name: &str) -> Result<fs::File> {
+fn group_guard(project: &Project, name: &str, starting: bool) -> Result<fs::File> {
     use sha2::{Digest, Sha256};
     let key = format!("{:x}", Sha256::digest(name));
     let file = lock_file(&project.storage.join(format!("group-{key}.lock")))?;
-    file.try_lock()
-        .with_context(|| format!("group {name} is changing"))?;
+    // Concurrent starts converge under the project lock. Teardown needs exclusive ownership.
+    if starting {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    }
+    .with_context(|| format!("group {name} is changing"))?;
     Ok(file)
 }
 fn validate_service(name: &str, task: &Service) -> Result<()> {
@@ -283,17 +288,9 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
         service.ports.extend(&project.ports);
     }
     let order = order(&manifest, name)?;
-    let _guard = project.exclusive()?;
-    let _group_guard = group_guard(project, name)?;
-    if reuse_leaf
-        && order.len() == 1
-        && let Some(run) = project.named(name)?.filter(Run::active)
-    {
-        project.check_available(&run)?;
-        let (_, ports) = slot_ports(name, &manifest.services[name], Some(&run))?;
-        port_claims::check_reuse(&run, &ports)?;
-        return Ok(vec![run]);
-    }
+    let mut guard = project.exclusive()?;
+    let _group_guard = group_guard(project, name, true)?;
+    let leaf_task = reuse_leaf && order.len() == 1;
     // Catch conflicts visible now before starting any dependency. Each new
     // supervisor checks again when it takes ownership of its ports.
     if order.len() > 1 {
@@ -313,7 +310,7 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
         port_claims::acquire(project, &pending, false)?;
     }
     let mut groups = claims(project)?;
-    let mut result = Vec::new();
+    let mut result: Vec<Run> = Vec::new();
     let mut launch = project.clone();
     launch.lifetime.set_group(name);
     for key in order {
@@ -324,7 +321,7 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
         let dir = project.root.join(&service.cwd).canonicalize()?;
         let before = project.named(&key)?.filter(Run::active);
         (launch.crossfade_slot, launch.ports) = slot_ports(&key, service, before.as_ref())?;
-        let run = launch.start_locked(
+        let mut run = launch.start_locked(
             Some(key),
             service.argv.clone(),
             dir,
@@ -332,10 +329,15 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
             None,
             Some(service.shutdown.clone().unwrap_or_default()),
         )?;
-        let owned = before.as_ref().is_none_or(|r| r.id != run.id)
-            || groups.values().flatten().any(|c| c.id == run.id && c.owned);
-        let group = groups.entry(name.to_owned()).or_default();
-        if !group.iter().any(|c| c.id == run.id) {
+        let created = before.as_ref().is_none_or(|r| r.id != run.id);
+        // Opening an existing leaf from the catalog must not acquire a group claim.
+        if (created || !leaf_task)
+            && !groups
+                .get(name)
+                .is_some_and(|g| g.iter().any(|c| c.id == run.id))
+        {
+            let owned = created || groups.values().flatten().any(|c| c.id == run.id && c.owned);
+            let group = groups.entry(name.to_owned()).or_default();
             group.push(Claim {
                 id: run.id.clone(),
                 owned,
@@ -352,24 +354,36 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
             let address = SocketAddr::from(([127, 0, 0, 1], port));
             let verify_owner = cfg!(any(windows, target_os = "linux"))
                 && run.reserved_ports.iter().any(|p| p.get() == port);
+            drop(guard);
             let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
+            while !tcp_ready(project, &run, address, verify_owner) {
                 ensure!(
-                    project.resolve(&run.id)?.active(),
+                    project.resolve(&run.id)?.status == "running",
                     "{} exited before readiness",
                     run.id
                 );
-                if tcp_ready(project, &run, address, verify_owner) {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    bail!(
-                        "{} did not open port {port}; inspect logs or use down {name}",
-                        run.id
-                    );
-                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "{} did not open port {port}; inspect logs or use down {name}",
+                    run.id
+                );
                 thread::sleep(Duration::from_millis(100));
             }
+            guard = project.exclusive()?;
+            // Another client could stop, replace or claim a dependency during the probe.
+            for member in result.iter_mut().chain([&mut run]) {
+                let service_name = member.name.as_deref().context("missing service name")?;
+                let current = project.resolve(service_name)?;
+                let completed_task = current.status == "exited"
+                    && manifest.services[service_name].ready_tcp.is_none();
+                ensure!(
+                    current.id == member.id && (current.status == "running" || completed_task),
+                    "{service_name} stopped or changed during readiness"
+                );
+                project.check_available(&current)?;
+                *member = current;
+            }
+            groups = claims(project)?;
         } else {
             ensure!(
                 run.status != "failed",
@@ -429,7 +443,7 @@ pub(crate) fn tcp_ready(
 }
 pub fn down(project: &Project, name: &str, actor: Actor) -> Result<Vec<Run>> {
     let guard = project.exclusive()?;
-    let _group_guard = group_guard(project, name)?;
+    let _group_guard = group_guard(project, name, false)?;
     let mut groups = claims(project)?;
     let group = groups
         .get(name)
