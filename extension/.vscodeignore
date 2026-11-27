@@ -19,6 +19,10 @@
 !bin/runfader.exe
 !bin/runfader
 !README.md
+!LICENSE
+!notices/
+!notices/Dependencies.txt
+!notices/Rust-library.html
 !package.json
 !skills/
 !skills/runfader/

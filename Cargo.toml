@@ -2,7 +2,9 @@
 name = "runfader"
 version = "0.11.1"
 edition = "2024"
-description = "Shared local process console for developers and coding agents"
+description = "A local process manager for VS Code and coding agents, with a shared CLI and MCP server"
+license = "MIT"
+repository = "https://github.com/TimeOfAnarchy/runfader"
 publish = false
 
 [dependencies]
