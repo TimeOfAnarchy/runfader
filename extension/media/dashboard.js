@@ -6,7 +6,6 @@ const words = {
   pick: ["Run a task…", "Запустить задачу…"],
   stopAgents: ["Stop agent runs", "Остановить задачи агентов"],
   map: ["Process map", "Карта процессов"],
-  topology: ["Dependencies", "Зависимости"],
   launch: ["Launch dependency", "Зависимость запуска"],
   runtime: ["Runtime links", "Рабочие связи"],
   empty: ["No processes yet", "Пока нет процессов"],
@@ -156,7 +155,6 @@ function draw() {
   canvas.style.height = height + "px";
   cards.replaceChildren();
   wires.replaceChildren();
-  by("runtime-key").hidden = !by("runtime").checked;
   for (const edge of graph.edges) {
     if (edge.type === "runtime" && !by("runtime").checked) continue;
     const a = points.get(edge.from),
@@ -371,7 +369,8 @@ window.addEventListener("message", ({ data: m }) => {
     by("warning").hidden = false;
     graph = { nodes: [], edges: [] };
     fingerprint = "";
-    by("summary").textContent = "";
+    by("summary").hidden = true;
+    by("runtime").parentElement.hidden = true;
     draw();
     return;
   }
@@ -390,16 +389,11 @@ window.addEventListener("message", ({ data: m }) => {
           !graph.edges.some((e) => e.type === "dependency" && e.to === n.id),
       ) || graph.nodes[0]
     )?.id;
-  by("summary").textContent =
-    tr("active") +
-    " · " +
-    graph.nodes.filter(
-      (n) => n.kind !== "group" && ["running", "starting", "stopping"].includes(n.status),
-    ).length +
-    "     /     " +
-    tr("groups") +
-    " · " +
-    graph.nodes.filter((n) => n.kind === "group").length;
+  by("active-count").textContent = graph.nodes.filter(
+    (n) => n.kind !== "group" && ["running", "starting", "stopping"].includes(n.status),
+  ).length;
+  by("group-count").textContent = graph.nodes.filter((n) => n.kind === "group").length;
+  by("summary").hidden = false;
   by("runtime").parentElement.hidden = !graph.edges.some(
     (e) => e.type === "runtime",
   );

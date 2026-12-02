@@ -25,24 +25,22 @@
           </button>
         </div>
       </header>
-      <section class="heading">
-        <div>
-          <h1 data-i="map"></h1>
-          <div id="summary" aria-live="polite"></div>
-        </div>
-        <label class="switch"
-          ><input id="runtime" type="checkbox" checked /><span
-            data-i="runtime"
-          ></span
-        ></label>
-      </section>
       <p id="warning" role="alert" hidden></p>
       <section class="board" aria-labelledby="map-caption">
         <div class="caption">
-          <strong id="map-caption" data-i="topology"></strong>
+          <div class="map-heading">
+            <h1 id="map-caption" data-i="map"></h1>
+            <div id="summary" aria-live="polite" aria-atomic="true" hidden>
+              <span><span data-i="active"></span> <b id="active-count"></b></span>
+              <span><span data-i="groups"></span> <b id="group-count"></b></span>
+            </div>
+          </div>
           <div class="legend">
-            <span><i></i><b data-i="launch"></b></span
-            ><span id="runtime-key"><i></i><b data-i="runtime"></b></span>
+            <span class="legend-item"><i aria-hidden="true"></i><span data-i="launch"></span></span>
+            <label class="legend-item runtime-key" hidden>
+              <i aria-hidden="true"></i><span data-i="runtime"></span>
+              <input id="runtime" type="checkbox" checked />
+            </label>
           </div>
         </div>
         <div class="viewport" tabindex="0">
