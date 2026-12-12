@@ -1,12 +1,14 @@
 # Runfader reference
 
-[Installation and quick start](../README.md)
+[Installation and quick start](../README.md) · [Interactive example](https://timeofanarchy.github.io/runfader/) · [Short videos](https://timeofanarchy.github.io/runfader/#watch)
 
 ## Terminal dashboard
 
 Run `runfader tui` (alias `runfader ui`) from a trusted project, or choose the folder with `runfader --project PATH tui`. Runfader 0.14 includes the dashboard in the same Windows and Linux executables as the CLI. It reads the same run IDs and logs as VS Code and MCP. It tracks only processes started through Runfader. The program running inside a task has non-interactive stdin.
 
 Use `runfader tui --demo` to try an isolated example. It starts an HTTP preview on a free loopback port and a worker, with two groups sharing the preview. Select **Groups**, review the plan for `dev` and confirm it. Only the worker stops. Quitting the demo stops its remaining processes and removes the temporary project. Its processes also expire after ten minutes.
+
+![Seven services in Runfader with a live HTTP log for the selected API.](media/dashboard.png)
 
 | Key | Action |
 | --- | --- |
@@ -24,7 +26,7 @@ Use a terminal at least 46 columns by 14 rows. Narrow terminals stack the panels
 
 ## VS Code sidebar
 
-[Install Runfader from the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) or run `code --install-extension timeofanarchy.runfader`. Version 0.13 supports Windows x64 and Linux x64 with glibc. Use the VSIX for the host that runs the workspace extension. For example, a WSL workspace needs the Linux binary and the project's tools inside WSL. The [quick start](../README.md#try-it-in-vs-code) covers manual installation.
+[Install the published version from the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) or run `code --install-extension timeofanarchy.runfader`. For a particular version, use the Windows x64 or Linux x64 VSIX for the host running the workspace extension. For example, a WSL workspace needs the Linux binary and the project's tools inside WSL. The [quick start](../README.md#try-it-in-vs-code) covers manual installation.
 
 **Runfader: Get Started** opens a walkthrough. Choose **Try the Live Demo** to open a private temporary project without writing to your workspace. Start Dev stack, share its web preview with Review and inspect the shutdown plan. Applying it stops the worker. Check the original preview PID and its HTTP health endpoint, then stop Review. You can cancel the plan and repeat the step. Closing the demo tab stops its runs and removes its temporary project. Both processes also expire after ten minutes in case the editor exits unexpectedly.
 
@@ -32,7 +34,7 @@ Open a trusted project folder and select **Runfader** in the Activity Bar. **Run
 
 **Current runs** shows live processes. **Run history** groups past runs by task, newest first. Expand a task to see when each run ended and open its own log. Failed runs show their exit code inline. For a stopped run, hover over the row to see its recorded exit code. The trash button beside **Run history** previews how many runs and logs can be deleted from that project.
 
-The status bar shows active runs and failures across open project folders. Click it to open the run list. A newer run with the same name or an explicit restart clears the older generation from the failure count. When an agent run fails while the project is open, **Open log** in the notification shows that run's output, even after a restart. Opening a project with old failures updates the count silently.
+The status bar shows active runs and failures across open project folders. Click it to open the run list. A newer run with the same name or an explicit restart clears the older generation from the failure count. Unnamed commands match by working directory and exact arguments. Lost supervisors stay visible until resolved. **Open log** in a failure notification opens that generation's output, even after a restart. Opening a project with old failures updates the count silently. If file notifications are unavailable, the extension polls the process store and retries the watcher.
 
 Give MCP `run`, `run_task`, `up` or `restart` a short `reason`, such as `"e2e for login fix"` (one line, up to 240 characters). The sidebar and process map show the client, session and reason. Runfader assigns each MCP connection a public `owner` ID. Reconnecting creates a new ID. Reusing a running service preserves its original attribution. Restart records the caller and their new reason on the new generation. CLI agents can supply their own stable session label, for example `runfader --agent --session login-qa run-task check --reason "verify login fix"`. Older runs and CLI launches without a session label can have no owner ID.
 
@@ -114,7 +116,7 @@ The optional CLI fallback skill ships in `skills/runfader/SKILL.md` in the sourc
 
 ### MCP bundle
 
-If your desktop client supports binary MCP bundles, install `runfader-0.13.0.mcpb` from the [GitHub release](https://github.com/TimeOfAnarchy/runfader/releases/tag/v0.13.0). The MCP Registry name is `io.github.TimeOfAnarchy/runfader`. You can verify the download against `packages[0].fileSha256` in [server.json](../server.json).
+If your desktop client supports binary MCP bundles, install `runfader-0.14.0.mcpb` from the [GitHub release](https://github.com/TimeOfAnarchy/runfader/releases/tag/v0.14.0). The [MCP Registry listing](https://registry.modelcontextprotocol.io/?q=runfader) is `io.github.TimeOfAnarchy/runfader`. Registries and stores can lag the GitHub release. Compare the download with the matching release's `SHA256SUMS` or `packages[0].fileSha256` in that tag's [server.json](../server.json).
 
 Select **Trusted project folder** when prompted. Use the same root as in VS Code to see the same runs. Ask the client to list project tasks to verify the connection. The bundle starts a local stdio server on Windows x64 or Linux x64 with glibc 2.31 or newer. It includes both executables and needs no separate runtime.
 
@@ -128,7 +130,7 @@ The following tools require Runfader 0.14 or newer. After upgrading, reconnect t
 | --- | --- | --- |
 | Run a test | `check` with `{"argv":["node","test.js"]}` | Run ID and exit code, plus a short failure excerpt on error. |
 | Run a catalog task | `check` with `{"task":"npm: test","timeout":60}` | Same response. Task inputs and a file path are optional. Use `up` for services and groups. |
-| Inspect the project | `summary` with `{}` | Active runs, lost supervisors and the latest failures. Returns at most 20 rows by default. Check `omitted` and `unreadable` when present. |
+| Inspect the project | `summary` with `{}` | Active runs first, then lost supervisors and the latest failures. Returns at most 20 rows by default. Check `omitted` and `unreadable` when present. |
 | Watch a running group | `wait_group` with `{"group":"dev","timeout":30}` | Watches the recorded run IDs at entry. Later replacements stay outside that watch. Set `event` to `exit` to match successful exits and stops too. |
 | Start and watch | `up` with `{"service":"checks","wait":30}` | Starts the group, then watches those exact runs. Without `wait`, `up` still returns the individual run records. |
 
@@ -260,7 +262,9 @@ Use `runfader stats` for all active runs in one project or `runfader --json stat
 
 The diagram uses the dependency graph from `runfader.json` and current supervisor records. Solid connections lead from a group or service on the left to its dependencies on the right. Group counts include its distinct running processes. Running indicates process liveness. Standalone active runs appear alongside the manifest. History is available in the sidebar.
 
-[See an example of a single project's dependencies and runtime links.](process-map.png)
+![Two project folders in the same process map with resource readings.](all-projects.png)
+
+[Watch a preview survive a session disconnect.](https://timeofanarchy.github.io/runfader/media/keep-preview.mp4)
 
 An agent or developer can add an optional `runfader.map.json` beside the manifest. Each node key is a service or group ID. A task alias routes the exact picker label through the same named service. Dashed links describe a runtime relationship such as a worker calling an API. They have no effect on launch order. The editor reloads both files on save.
 
@@ -349,9 +353,15 @@ node --test "tests/*.test.cjs"
 
 The packaging script writes the executable, CLI archive and VSIX to `dist/`. It uses npm to obtain the pinned packaging tool and does not publish or install the extension.
 
+### Additional checks
+
+For keyboard and resize tests, make `node-pty` and `@xterm/headless` available to Node through `NODE_PATH` or a local installation. Run `node scripts/test-tui.cjs`. Set `RUNFADER_TEST_BINARY` to test an unpacked release. The test creates a private workspace and stops its own processes. The [token benchmark](#compact-agent-workflows) uses a separate temporary project.
+
+The [project website](https://timeofanarchy.github.io/runfader/) is static. Preview `docs/index.html` directly or serve `docs` on localhost. The example runs entirely in the browser. The videos use the real terminal dashboard and the extension's process map with a test MCP client.
+
 ### Packaging a release for the MCP Registry
 
 1. Match the version in `mcpb/manifest.json` to the VS Code extension and CLI. Put the two published CLI archives and their verified `SHA256SUMS` together in a fresh directory.
-2. Run `python scripts/package-mcpb.py dist/0.13.0` with that directory. The script verifies both archives and prints the bundle's SHA-256. It refuses to overwrite an existing bundle.
+2. Run `python scripts/package-mcpb.py dist/0.14.0` with that directory. The script verifies both archives and prints the bundle's SHA-256. It refuses to overwrite an existing bundle.
 3. Check both platforms with a compatible MCP client. Update the version, release URL, icon URL and digest in `server.json`. Upload the tested bundle to the corresponding GitHub release.
 4. After the manifest is on `main`, manually run **Publish Runfader to the MCP Registry** in GitHub Actions. It verifies the public download and authenticates through GitHub OIDC. Each new registry publication needs a new version.

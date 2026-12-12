@@ -214,26 +214,18 @@ impl<'a> Resolver<'a> {
     }
     pub fn recipe(&mut self, label: &str) -> Result<Recipe> {
         let mut nodes = BTreeMap::new();
-        self.visit(label, &mut BTreeSet::new(), &mut nodes, false)?;
+        task::walk(label, |name| {
+            let step = self.step(name, name != label)?;
+            let deps = step.deps.clone();
+            nodes.insert(name.to_owned(), step);
+            Ok(deps)
+        })?;
         Ok(Recipe {
             root: label.into(),
             nodes,
         })
     }
-    fn visit(
-        &mut self,
-        label: &str,
-        visiting: &mut BTreeSet<String>,
-        nodes: &mut BTreeMap<String, Step>,
-        dependency: bool,
-    ) -> Result<()> {
-        if nodes.contains_key(label) {
-            return Ok(());
-        }
-        ensure!(
-            visiting.insert(label.into()),
-            "task dependency cycle at {label}"
-        );
+    fn step(&mut self, label: &str, dependency: bool) -> Result<Step> {
         let entry = self
             .catalog
             .tasks
@@ -246,18 +238,13 @@ impl<'a> Resolver<'a> {
         if let Some(argv) = &entry.discovered {
             // These are literal arguments from a manifest, not VS Code
             // expressions. They must not inherit tasks.json shell or cwd.
-            nodes.insert(
-                label.into(),
-                Step {
-                    argv: argv.clone(),
-                    cwd: PathBuf::from(&self.root),
-                    env: BTreeMap::new(),
-                    deps: Vec::new(),
-                    sequence: false,
-                },
-            );
-            visiting.remove(label);
-            return Ok(());
+            return Ok(Step {
+                argv: argv.clone(),
+                cwd: PathBuf::from(&self.root),
+                env: BTreeMap::new(),
+                deps: Vec::new(),
+                sequence: false,
+            });
         }
         let c = &entry.config;
         ensure!(
@@ -269,9 +256,6 @@ impl<'a> Resolver<'a> {
             Some(Value::String(s)) => vec![s.clone()],
             Some(v) => serde_json::from_value(v.clone()).context("dependsOn needs task labels")?,
         };
-        for dep in &deps {
-            self.visit(dep, visiting, nodes, true)?;
-        }
         let def = if c["command"].is_null() {
             c.get("_execution").unwrap_or(c)
         } else {
@@ -304,17 +288,12 @@ impl<'a> Resolver<'a> {
             None if !deps.is_empty() => vec![],
             _ => bail!("{label} requires a VS Code task provider with shell or process execution"),
         };
-        nodes.insert(
-            label.into(),
-            Step {
-                env,
-                cwd,
-                argv,
-                deps,
-                sequence: c["dependsOrder"] == "sequence",
-            },
-        );
-        visiting.remove(label);
-        Ok(())
+        Ok(Step {
+            env,
+            cwd,
+            argv,
+            deps,
+            sequence: c["dependsOrder"] == "sequence",
+        })
     }
 }

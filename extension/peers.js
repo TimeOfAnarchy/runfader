@@ -75,16 +75,17 @@ async function readPeer(directory, file) {
 async function discover(directory, local, makeFolder, location) {
   if (!directory) return [];
   const names = await fs.readdir(directory).catch(() => []);
-  const seen = new Set(local.map((folder) => folder.uri.fsPath));
+  const key = (root) => process.platform === 'win32' ? root.toLowerCase() : root;
+  const seen = new Set(local.map((folder) => key(folder.uri.fsPath)));
   const found = [];
   // Bound connect attempts even after a crash leaves stale registrations.
   for (let i = 0; i < names.length; i += 8) {
     const rows = await Promise.all(
       names.slice(i, i + 8).map(async (file) => {
         const peer = await readPeer(directory, file);
-        if (!peer || seen.has(peer.root) || !(await alive(peer))) return;
-        const folder = makeFolder(peer);
+        if (!peer || seen.has(key(peer.root)) || !(await alive(peer))) return;
         try {
+          const folder = makeFolder(peer);
           if ((await location(folder)) !== peer.storage) return;
           return folder;
         } catch {
@@ -93,8 +94,8 @@ async function discover(directory, local, makeFolder, location) {
       }),
     );
     for (const folder of rows)
-      if (folder && !seen.has(folder.uri.fsPath)) {
-        seen.add(folder.uri.fsPath);
+      if (folder && !seen.has(key(folder.uri.fsPath))) {
+        seen.add(key(folder.uri.fsPath));
         found.push(folder);
       }
   }

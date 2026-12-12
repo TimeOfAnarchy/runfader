@@ -62,9 +62,13 @@ impl Check {
             if let Some(code) = current.exit_code {
                 result["exit_code"] = json!(code);
             }
-            if current.exit_code.is_none()
-                || !matches!(current.status.as_str(), "exited" | "failed")
-            {
+            // A supervisor failure can follow a successful child exit.
+            let expected = match current.exit_code {
+                Some(0) => "exited",
+                Some(_) => "failed",
+                None => "",
+            };
+            if current.status != expected {
                 result["status"] = json!(current.status);
             }
             add_error(&mut result, &current);
@@ -104,15 +108,20 @@ pub fn summary(project: &Project, limit: usize) -> Result<Value> {
     ensure!((1..=100).contains(&limit), "limit must be 1..100");
     let inventory = project.inventory()?;
     let mut names = HashSet::new();
-    let mut previous = HashSet::new();
-    let mut rows = Vec::new();
+    let mut commands = HashSet::new();
+    let previous: HashSet<_> = inventory
+        .runs
+        .iter()
+        .filter_map(|r| r.previous.as_deref())
+        .collect();
+    let mut selected = Vec::new();
     let mut active = 0;
     let mut failed = 0;
     for run in &inventory.runs {
-        if let Some(id) = &run.previous {
-            previous.insert(id.as_str());
-        }
-        let latest = run.name.as_ref().is_none_or(|name| names.insert(name));
+        let latest = match &run.name {
+            Some(name) => names.insert(name),
+            None => commands.insert((&run.cwd, &run.argv)),
+        };
         if run.active() {
             active += 1;
         } else if run.status == "lost"
@@ -122,7 +131,14 @@ pub fn summary(project: &Project, limit: usize) -> Result<Value> {
         } else {
             continue;
         }
-        if rows.len() < limit {
+        selected.push(run);
+    }
+    // Keep active work visible even when the most recent commands failed.
+    selected.sort_by_key(|r| !r.active());
+    let rows = selected
+        .into_iter()
+        .take(limit)
+        .map(|run| {
             let mut item = row(run);
             if run.actor == Actor::Agent {
                 item["agent"] = json!(true);
@@ -132,9 +148,9 @@ pub fn summary(project: &Project, limit: usize) -> Result<Value> {
             {
                 item["command"] = json!(program.chars().take(64).collect::<String>());
             }
-            rows.push(item);
-        }
-    }
+            item
+        })
+        .collect::<Vec<_>>();
     let count = active + failed;
     let mut result = json!({"active":active,"failed":failed});
     if count > 0 {

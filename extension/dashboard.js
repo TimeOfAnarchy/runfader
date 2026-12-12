@@ -145,6 +145,7 @@ function dashboards(
   }
 
   async function handle(entry, msg) {
+    if (entry.disposed || closed) return;
     const panel = entry.panel,
       web = panel.webview;
     try {
@@ -206,6 +207,7 @@ function dashboards(
       if (!target) return;
       const { folder, node: n } = target;
       await available(folder);
+      if (entry.disposed || closed || !resolveTarget(entry.targets, members(entry), msg)) return;
       if (msg.action === "start" && n.kind !== "run") await cli(folder, "up", n.id);
       else if (msg.action === "down" && n.kind !== "run" && n.claimed)
         await previewDown(folder, n.id);
@@ -249,7 +251,7 @@ function dashboards(
       report(error);
     } finally {
       if (!entry.disposed && (msg?.type === "action" || msg?.type === "demoStep"))
-        await web.postMessage({ type: "settled", id: msg.id, action: msg.action });
+        await web.postMessage({ type: "settled", id: msg.id, action: msg.action, step: msg.step });
     }
   }
 

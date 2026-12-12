@@ -884,12 +884,11 @@ impl Project {
         } else {
             &run.argv
         };
-        let executable = Path::new(&argv[0]);
-        let executable = if executable.is_relative() && executable.components().count() > 1 {
-            run.cwd.join(executable)
-        } else {
-            executable.to_owned()
-        };
+        let executable = crate::environment::program(
+            &argv[0],
+            &run.cwd,
+            crate::environment::saved_path(snapshot),
+        );
         let mut command = CommandWrap::with_new(executable, |cmd| {
             cmd.args(&argv[1..])
                 .current_dir(&run.cwd)

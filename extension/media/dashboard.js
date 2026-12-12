@@ -99,6 +99,7 @@ const pending = new Set();
 const probes = new Map();
 const readings = new Map();
 const charts = new Map();
+let advancing = false;
 let complete,
   demo,
   scope = saved.scope || "";
@@ -123,7 +124,8 @@ by("projects").onchange = (e) => {
   save();
 };
 by("next-step").onclick = () => {
-  if (!demo) return;
+  if (!demo || advancing) return;
+  advancing = true;
   by("next-step").disabled = true;
   host.postMessage({ type: "demoStep", step: demo.step });
 };
@@ -411,7 +413,11 @@ function inspect() {
   const sessionId = n.run?.session;
   fact("session", sessionId?.startsWith("mcp-") ? sessionId.slice(0, 12) + "…" : sessionId, sessionId);
   fact("reason", n.run?.reason);
-  if (n.run?.adopted) fact("adopted", n.run.adopted.owner || n.run.adopted.client || tr("agent"));
+  if (n.run?.adopted) {
+    const { owner, client } = n.run.adopted;
+    const short = owner?.startsWith("mcp-") ? owner.slice(0, 12) + "…" : owner;
+    fact("adopted", client || short || tr("agent"), owner);
+  }
   if (n.run?.lifetime) {
     const { ttl, stop_with_session: session } = n.run.lifetime;
     fact("expires", [ttl && ttl + (ru ? " с" : " s"), session && tr("sessionLife")].filter(Boolean).join(" · "));
@@ -672,7 +678,7 @@ function showGuide() {
   by("step-title").textContent = title;
   by("step-hint").textContent = hint;
   by("next-step").textContent = action;
-  by("next-step").disabled = false;
+  by("next-step").disabled = advancing;
 }
 function projectLabel(project) {
   return project.external ? project.name + " · " + tr("otherWindow") : project.name;
@@ -725,7 +731,10 @@ window.addEventListener("message", ({ data: m }) => {
   }
   if (m.type === "settled") {
     pending.delete(actionKey(m.id, m.action));
-    by("next-step").disabled = false;
+    if (m.step !== undefined) {
+      advancing = false;
+      by("next-step").disabled = false;
+    }
     inspect();
     return;
   }

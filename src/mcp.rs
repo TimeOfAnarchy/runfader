@@ -443,10 +443,12 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
                 "wait must be 0..120 seconds"
             );
             let (project, _) = launch_options(project, args, session)?;
-            let runs = services::up(&project, param("service")?, agent)?;
+            let name = param("service")?;
             if let Some(timeout) = wait {
+                let runs = services::up_watched(&project, name, agent)?;
                 wait_any::started(&project, runs, timeout)?
             } else {
+                let runs = services::up(&project, name, agent)?;
                 json!(runs.iter().map(brief).collect::<Vec<_>>())
             }
         }

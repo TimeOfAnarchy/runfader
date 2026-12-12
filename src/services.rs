@@ -400,14 +400,25 @@ fn validate_ports<'a>(m: &Manifest, members: impl IntoIterator<Item = &'a str>) 
     Ok(())
 }
 pub fn up(project: &Project, name: &str, actor: Actor) -> Result<Vec<Run>> {
-    start(project, name, actor, false)
+    start(project, name, actor, StartMode::Group)
 }
 
 pub fn start_task(project: &Project, name: &str, actor: Actor) -> Result<Vec<Run>> {
-    start(project, name, actor, true)
+    start(project, name, actor, StartMode::Task)
 }
 
-fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Result<Vec<Run>> {
+pub(crate) fn up_watched(project: &Project, name: &str, actor: Actor) -> Result<Vec<Run>> {
+    start(project, name, actor, StartMode::Watched)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    Group,
+    Task,
+    Watched,
+}
+
+fn start(project: &Project, name: &str, actor: Actor, mode: StartMode) -> Result<Vec<Run>> {
     let mut manifest = read_manifest(project)?;
     if let Some(service) = manifest.services.get_mut(name) {
         service.ports.extend(&project.ports);
@@ -415,7 +426,7 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
     let order = order(&manifest, name)?;
     let mut guard = project.exclusive()?;
     let _group_guard = group_guard(project, name, true)?;
-    let leaf_task = reuse_leaf && order.len() == 1;
+    let leaf_task = mode == StartMode::Task && order.len() == 1;
     // Catch conflicts visible now before starting any dependency. Each new
     // supervisor checks again when it takes ownership of its ports.
     if order.len() > 1 {
@@ -467,11 +478,21 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
         if !created && !leaf_task {
             attach(project, name, &order, &run, false)?;
         }
+        // A fast process can already be terminal by the first state read.
+        // Give the watcher its ID, and never start its dependents.
+        if mode == StartMode::Watched && matches!(run.status.as_str(), "failed" | "lost") {
+            result.push(run);
+            return Ok(result);
+        }
         if let Some(probe) = service.probe() {
             drop(guard);
             let deadline = Instant::now() + Duration::from_secs(10);
             while let Err(e) = probe.ready(project, &run) {
                 run = project.resolve(&run.id)?;
+                if mode == StartMode::Watched && matches!(run.status.as_str(), "failed" | "lost") {
+                    result.push(run);
+                    return Ok(result);
+                }
                 ensure!(
                     run.active() && run.status != "stopping",
                     "{} exited before readiness",
@@ -515,7 +536,7 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
             }
         } else {
             ensure!(
-                run.status != "failed",
+                !matches!(run.status.as_str(), "failed" | "lost"),
                 "{} failed; inspect its logs",
                 run.id
             );

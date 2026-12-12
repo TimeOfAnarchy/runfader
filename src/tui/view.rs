@@ -67,9 +67,13 @@ fn panel(frame: &mut Frame, area: Rect, title: &str, color: Color) -> Rect {
     inside
 }
 
-pub(super) fn draw(frame: &mut Frame, app: &App) {
+pub(super) fn fits(area: Rect) -> bool {
+    area.width >= 46 && area.height >= 14
+}
+
+pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    if area.width < 46 || area.height < 14 {
+    if !fits(area) {
         frame.render_widget(
             Paragraph::new("Runfader · resize to 46×14 or larger · q quit")
                 .style(fg(GOLD))
@@ -128,7 +132,10 @@ pub(super) fn draw(frame: &mut Frame, app: &App) {
         } else {
             fg(DIM)
         };
-        tabs.push(Span::styled(format!(" {name} "), style));
+        tabs.push(Span::styled(
+            format!("{} {name} ", if app.tab == tab { "▸" } else { " " }),
+            style,
+        ));
         tabs.push(Span::raw(" "));
     }
     if !app.filter.is_empty() {
@@ -136,8 +143,8 @@ pub(super) fn draw(frame: &mut Frame, app: &App) {
     }
     frame.render_widget(Line::from(tabs), row(area, 2));
     let body = Rect::new(area.x, area.y + 3, area.width, area.height - 5);
-    if app.zoom {
-        detail(frame, body, app);
+    app.log_rows = if app.zoom {
+        detail(frame, body, app)
     } else {
         let (left, right) = if area.width >= 108 {
             let w = ((u32::from(area.width) * 53 / 100) as u16).min(88);
@@ -153,9 +160,12 @@ pub(super) fn draw(frame: &mut Frame, app: &App) {
             )
         };
         list(frame, left, app);
-        detail(frame, right, app);
-    }
-    let (msg, color) = if let Some((msg, _)) = &app.notice {
+        detail(frame, right, app)
+    };
+    app.scroll = app.scroll.min(app.log_rows.saturating_sub(1));
+    let (msg, color) = if matches!(app.overlay, Some(Overlay::Confirm { .. })) {
+        ("Review the action before confirming".into(), GOLD)
+    } else if let Some((msg, _)) = &app.notice {
         (msg.clone(), GOLD)
     } else if let Some(msg) = &app.snapshot.warning {
         (clean(msg), RED)
@@ -167,6 +177,9 @@ pub(super) fn draw(frame: &mut Frame, app: &App) {
         match app.tab {
             Tab::Tasks => ("Enter run task   / filter   F5 reload".into(), BLUE),
             Tab::Groups => ("Enter review shutdown   / filter".into(), BLUE),
+            Tab::Runs if app.rows.is_empty() && app.demo => {
+                ("t restart demo tasks   q clean up".into(), BLUE)
+            }
             Tab::Runs if app.rows.is_empty() => {
                 ("t browse project tasks   : start a command".into(), BLUE)
             }
@@ -182,9 +195,15 @@ pub(super) fn draw(frame: &mut Frame, app: &App) {
         row(area, area.height - 2),
     );
     let help = if app.demo && area.width >= 78 {
-        " DEMO    3 Groups → Enter on dev to keep the shared preview    q clean up"
+        if app.snapshot.groups.contains_key("dev") {
+            " DEMO    3 Groups → Enter on dev to keep the shared preview    q clean up"
+        } else if app.snapshot.groups.contains_key("review") {
+            " DEMO    1 Runs → h on preview to check HTTP health    q clean up"
+        } else {
+            " DEMO    t browse demo tasks    q clean up"
+        }
     } else if app.demo {
-        " DEMO    3 groups    ? help    q clean up"
+        " DEMO    3 Groups    ? help    q clean up"
     } else if area.width >= 78 {
         " ↑↓ select   Tab switch   t tasks   : command   / filter   ? help   q detach"
     } else {
@@ -207,7 +226,9 @@ fn list(frame: &mut Frame, area: Rect, app: &App) {
     let position = if count == 0 { 0 } else { app.selected + 1 };
     let inner = panel(frame, area, &format!("{title}  {position}/{count}"), MINT);
     if count == 0 {
-        let hint = if !app.filter.is_empty() {
+        let hint = if !app.loaded && app.tab != Tab::Tasks {
+            "Reading project…"
+        } else if !app.filter.is_empty() {
             "No matches · Esc clears the filter"
         } else {
             match app.tab {
@@ -224,7 +245,7 @@ fn list(frame: &mut Frame, area: Rect, app: &App) {
                 .style(fg(DIM)),
             inner,
         );
-        if app.tab == Tab::Runs && app.filter.is_empty() {
+        if app.loaded && app.tab == Tab::Runs && app.filter.is_empty() {
             recent(frame, inner, app, 3);
         }
         return;
@@ -286,7 +307,8 @@ fn list(frame: &mut Frame, area: Rect, app: &App) {
             Tab::Tasks | Tab::Groups => {
                 spans.push(Span::styled(fit(&clean(key), name_width - 1), name));
                 let source = if app.tab == Tab::Groups {
-                    format!("{} runs", app.snapshot.groups[key].len())
+                    let count = app.snapshot.groups[key].len();
+                    format!("{count} {}", if count == 1 { "run" } else { "runs" })
                 } else {
                     app.tasks
                         .iter()
@@ -368,8 +390,12 @@ fn recent(frame: &mut Frame, area: Rect, app: &App, top: u16) {
                 row(area, top),
             );
         }
-        let name = fit(&label(run), usize::from(area.width.saturating_sub(24)));
-        let code = run.exit_code.map_or(String::new(), |n| format!("exit {n}"));
+        let name = fit(&label(run), usize::from(area.width.saturating_sub(31)));
+        let code = if run.status == "stopped" {
+            run.stop_method.clone().unwrap_or_default()
+        } else {
+            run.exit_code.map_or(String::new(), |n| format!("exit {n}"))
+        };
         frame.render_widget(
             Line::from(vec![
                 Span::styled(format!("   {name} "), fg(DIM)),
@@ -416,10 +442,9 @@ fn spark(values: &std::collections::VecDeque<f64>, min: f64) -> String {
     format!("{bars:>14}")
 }
 
-fn detail(frame: &mut Frame, area: Rect, app: &App) {
+fn detail(frame: &mut Frame, area: Rect, app: &App) -> usize {
     if let Some(run) = app.run() {
-        run_panel(frame, area, app, run);
-        return;
+        return run_panel(frame, area, app, run);
     }
     let current = app.current().unwrap_or_default();
     let mut lines = Vec::new();
@@ -465,7 +490,7 @@ fn detail(frame: &mut Frame, area: Rect, app: &App) {
         for id in ids {
             if let Some(r) = app.snapshot.get(id) {
                 lines.push(Line::from(vec![
-                    Span::styled(format!("{:<11}", r.status), fg(status(&r.status))),
+                    Span::styled(format!("{:<11}", clean(&r.status)), fg(status(&r.status))),
                     Span::raw(label(r)),
                 ]));
             } else {
@@ -473,6 +498,9 @@ fn detail(frame: &mut Frame, area: Rect, app: &App) {
             }
         }
         frame.render_widget(Paragraph::new(lines), inner);
+    } else if app.demo {
+        let inner = panel(frame, area, "Shared preview", BLUE);
+        frame.render_widget(Paragraph::new("In Groups, select dev and review the plan. The preview stays up for review. Press q to end the demo.").wrap(Wrap{trim:true}),inner);
     } else {
         let inner = panel(frame, area, "Quick start", BLUE);
         let lines = vec![
@@ -487,9 +515,10 @@ fn detail(frame: &mut Frame, area: Rect, app: &App) {
         ];
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
+    0
 }
 
-fn run_panel(frame: &mut Frame, area: Rect, app: &App, run: &Run) {
+fn run_panel(frame: &mut Frame, area: Rect, app: &App, run: &Run) -> usize {
     let title = fit(&label(run), (area.width as usize).saturating_sub(9));
     let state = if app.scroll > 0 {
         "PAUSED"
@@ -581,8 +610,8 @@ fn run_panel(frame: &mut Frame, area: Rect, app: &App, run: &Run) {
     }
     let room = (inner.height as usize).saturating_sub(facts.len());
     frame.render_widget(Paragraph::new(facts), inner);
-    let mut visible = Vec::new();
-    for line in app.logs.iter().rev().skip(app.scroll).take(room) {
+    let mut wrapped = Vec::new();
+    for line in &app.logs {
         let color = if ["ERROR", "error:", "FATAL", "panic", "Traceback", "failed"]
             .iter()
             .any(|key| line.contains(key))
@@ -593,31 +622,16 @@ fn run_panel(frame: &mut Frame, area: Rect, app: &App, run: &Run) {
         } else {
             Color::Reset
         };
-        let mut start = 0;
-        let mut used = 0;
-        let mut wrapped = Vec::new();
-        for (i, c) in line.char_indices() {
-            let w = c.width().unwrap_or(0);
-            if used + w > width {
-                wrapped.push(&line[start..i]);
-                start = i;
-                used = 0;
-            }
-            used += w;
-        }
-        wrapped.push(&line[start..]);
-        visible.extend(
-            wrapped
-                .into_iter()
-                .rev()
-                .take(room - visible.len())
-                .map(|s| Line::styled(s, fg(color))),
-        );
-        if visible.len() == room {
-            break;
-        }
+        wrap(line, width, |s| wrapped.push(Line::styled(s, fg(color))));
     }
-    visible.reverse();
+    // Scroll rendered rows so even a single very long line is navigable.
+    let max_scroll = wrapped.len().saturating_sub(room).max(1);
+    let end = wrapped
+        .len()
+        .saturating_sub(app.scroll.min(wrapped.len().saturating_sub(room)));
+    let mut visible = wrapped
+        .drain(end.saturating_sub(room)..end)
+        .collect::<Vec<_>>();
     if visible.is_empty() {
         visible.push(Line::styled(
             if run.active() {
@@ -637,6 +651,25 @@ fn run_panel(frame: &mut Frame, area: Rect, app: &App, run: &Run) {
             room as u16,
         ),
     );
+    if app.logs.is_empty() {
+        0
+    } else {
+        max_scroll + 1
+    }
+}
+
+fn wrap<'a>(line: &'a str, width: usize, mut push: impl FnMut(&'a str)) {
+    let (mut start, mut used) = (0, 0);
+    for (i, c) in line.char_indices() {
+        let w = c.width().unwrap_or(0);
+        if used + w > width {
+            push(&line[start..i]);
+            start = i;
+            used = 0;
+        }
+        used += w;
+    }
+    push(&line[start..]);
 }
 
 fn popup(frame: &mut Frame, area: Rect, app: &App, overlay: &Overlay) {
@@ -650,7 +683,11 @@ fn popup(frame: &mut Frame, area: Rect, app: &App, overlay: &Overlay) {
                 "PgUp/PgDn   Pause and scroll    End  Follow".into(),
                 "s Stop      f Force stop        r Restart".into(),
                 "p Pin       a Take over         h Check health".into(),
-                ": Command   t Task picker       g Groups".into(),
+                if app.demo {
+                    "t Task picker     g Groups".into()
+                } else {
+                    ": Command   t Task picker       g Groups".into()
+                },
                 if app.demo {
                     "q / Ctrl+C  Close and clean up this demo".into()
                 } else {
@@ -691,10 +728,11 @@ fn popup(frame: &mut Frame, area: Rect, app: &App, overlay: &Overlay) {
     };
     let width = area.width.saturating_sub(4).min(88);
     let inner_width = width.saturating_sub(2) as usize;
-    let rows: usize = body
-        .iter()
-        .map(|line| line.width().max(1).div_ceil(inner_width))
-        .sum();
+    let mut text = Vec::new();
+    for line in &body {
+        wrap(line, inner_width, |s| text.push(Line::raw(s)));
+    }
+    let rows = text.len();
     let height = (rows + 4).min(area.height.saturating_sub(2) as usize) as u16;
     let outer = Rect::new(
         area.x + (area.width - width) / 2,
@@ -714,11 +752,9 @@ fn popup(frame: &mut Frame, area: Rect, app: &App, overlay: &Overlay) {
     } else {
         scroll.min(max_scroll)
     };
-    let text = body.into_iter().map(Line::raw).collect::<Vec<_>>();
     frame.render_widget(
         Paragraph::new(text)
             .style(style)
-            .wrap(Wrap { trim: false })
             .scroll((offset.min(u16::MAX as usize) as u16, 0)),
         Rect::new(inner.x, inner.y, inner.width, inner.height - 1),
     );

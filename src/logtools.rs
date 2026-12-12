@@ -401,7 +401,7 @@ fn query(
     };
     let mut has_room = true;
     while scan.cursor < end {
-        let to = end.min(scan.cursor + CHUNK);
+        let to = end.min(scan.cursor.saturating_add(CHUNK));
         has_room = scan.read(&snapshot, to, &mut add)?;
         if !has_room {
             break;
@@ -543,7 +543,7 @@ impl WaitArgs {
                     Some(scanner) => scanner,
                     None => scan.insert(Scanner::new(&snapshot, wanted)?),
                 };
-                let to = snapshot.size.min(scanner.cursor + SCAN_BYTES);
+                let to = snapshot.size.min(scanner.cursor.saturating_add(SCAN_BYTES));
                 let mut check = |line: Line| {
                     matched_line = pattern
                         .find(&line.text)
@@ -551,7 +551,7 @@ impl WaitArgs {
                     Ok(matched_line.is_none())
                 };
                 while scanner.cursor < to {
-                    let end = to.min(scanner.cursor + CHUNK);
+                    let end = to.min(scanner.cursor.saturating_add(CHUNK));
                     if !scanner.read(&snapshot, end, &mut check)?
                         || (timeout > 0 && Instant::now() >= deadline)
                     {

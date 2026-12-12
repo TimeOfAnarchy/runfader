@@ -24,6 +24,21 @@ pub(super) fn clean(s: &str) -> String {
 }
 
 pub(super) fn label(run: &Run) -> String {
+    if run.name.is_none() {
+        let args = &run.argv;
+        if (args.len() == 3 && args[0] == "/bin/sh" && args[1] == "-c")
+            || (args.len() == 5
+                && args[..4]
+                    == [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                    ])
+        {
+            return clean(&args[args.len() - 1]);
+        }
+    }
     let task = run.argv.first().is_some_and(|s| s == task::MARKER);
     let name = if task {
         run.argv.get(2)

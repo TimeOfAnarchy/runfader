@@ -31,6 +31,7 @@ def contents(folder, manifest):
     files = {
         "manifest.json": (json.dumps(manifest, indent=2) + "\n").encode(),
         "icon.png": (ROOT / "extension/media/runfader.png").read_bytes(),
+        "terminal.png": (ROOT / "docs/media/dashboard.png").read_bytes(),
         "all-projects.png": (ROOT / "docs/all-projects.png").read_bytes(),
     }
     # Keep both dependency notices. The Windows build has extra dependencies.

@@ -1,5 +1,53 @@
 use anyhow::{Context, Result};
-use std::{env, ffi::OsString, fs, io::ErrorKind, path::Path, process::Command};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+/// Resolve paths relative to a step's own directory. Windows package managers
+/// often ship only a .cmd shim. Use the effective PATH and preserve argv.
+pub(crate) fn program(name: &str, cwd: &Path, _path: Option<&OsStr>) -> PathBuf {
+    let exe = Path::new(name);
+    if exe.is_relative() && exe.components().count() > 1 {
+        return cwd.join(exe);
+    }
+    #[cfg(windows)]
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "npm" | "npx" | "pnpm" | "pnpx" | "yarn" | "yarnpkg" | "corepack"
+    ) {
+        let fallback;
+        let path = match _path {
+            Some(path) => path,
+            None => {
+                fallback = env::var_os("PATH").unwrap_or_default();
+                &fallback
+            }
+        };
+        for dir in env::split_paths(path).filter(|dir| dir.is_absolute()) {
+            for suffix in ["exe", "cmd"] {
+                let file = dir.join(name).with_extension(suffix);
+                if file.is_file() {
+                    return file;
+                }
+            }
+        }
+    }
+    exe.to_owned()
+}
+
+pub(crate) fn saved_path(snapshot: Option<&[(OsString, OsString)]>) -> Option<&OsStr> {
+    snapshot.map(|entries| {
+        entries
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map_or(OsStr::new(""), |(_, v)| v.as_os_str())
+    })
+}
 
 #[cfg(windows)]
 type Unit = u16;

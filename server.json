@@ -2,17 +2,17 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.TimeOfAnarchy/runfader",
   "title": "Runfader",
-  "description": "Run local dev servers, follow logs and manage shared tasks with coding agents and VS Code.",
+  "description": "Run dev servers, inspect logs and share tasks across your terminal, VS Code and coding agents.",
   "repository": {
     "url": "https://github.com/TimeOfAnarchy/runfader",
     "source": "github",
     "id": "1474233087"
   },
-  "version": "0.13.0",
-  "websiteUrl": "https://github.com/TimeOfAnarchy/runfader",
+  "version": "0.14.0",
+  "websiteUrl": "https://timeofanarchy.github.io/runfader/",
   "icons": [
     {
-      "src": "https://raw.githubusercontent.com/TimeOfAnarchy/runfader/v0.13.0/extension/media/runfader.png",
+      "src": "https://raw.githubusercontent.com/TimeOfAnarchy/runfader/v0.14.0/extension/media/runfader.png",
       "mimeType": "image/png",
       "sizes": [
         "256x256"
@@ -22,8 +22,8 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/TimeOfAnarchy/runfader/releases/download/v0.13.0/runfader-0.13.0.mcpb",
-      "fileSha256": "aadac9255a7a7e8264651b77fdb449fd766e9dd1d2a850bc3f4ee274c8523acb",
+      "identifier": "https://github.com/TimeOfAnarchy/runfader/releases/download/v0.14.0/runfader-0.14.0.mcpb",
+      "fileSha256": "688df8f807469852fcf99fb0498c2d2181666da93a3c017f000d840935b202ae",
       "transport": {
         "type": "stdio"
       }

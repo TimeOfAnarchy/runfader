@@ -420,9 +420,15 @@ impl<'a> Snapshot<'a> {
         let dir = run.log_path.parent().context("missing log directory")?;
         let lock = log_lock(dir, true)?;
         let mut parts = archives(dir)?;
-        let (base, initial) = parts
-            .last()
-            .map_or((0, NORMAL), |s| (s.base + s.len, s.end));
+        let (base, initial) = match parts.last() {
+            Some(s) => (
+                s.base
+                    .checked_add(s.len)
+                    .context("invalid archived log offset")?,
+                s.end,
+            ),
+            None => (0, NORMAL),
+        };
         match fs::metadata(&run.log_path) {
             Ok(meta) => parts.push(Part {
                 path: run.log_path.clone(),
@@ -434,10 +440,15 @@ impl<'a> Snapshot<'a> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !parts.is_empty() => {}
             Err(e) => return Err(e.into()),
         }
+        let size = parts.last().context("missing log")?;
+        let size = size
+            .base
+            .checked_add(size.len)
+            .context("invalid log length")?;
         Ok(Self {
             dir,
             oldest: parts[0].base,
-            size: parts.last().map_or(0, |s| s.base + s.len),
+            size,
             parts,
             _lock: lock,
         })
@@ -470,6 +481,7 @@ impl<'a> Snapshot<'a> {
     }
 
     pub fn raw(&self, start: u64, end: u64) -> Result<Vec<u8>> {
+        ensure!(start <= end && end <= self.size, "invalid log range");
         let mut raw = Vec::with_capacity((end - start) as usize);
         for part in &self.parts {
             let from = start.max(part.base);
@@ -610,7 +622,7 @@ impl IngestionClock {
             return Ok(None);
         };
         while let Some((offset, time)) = clock.next {
-            if clock.base + offset > cursor {
+            if offset > cursor - clock.base {
                 break;
             }
             clock.current = Some(time);

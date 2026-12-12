@@ -11,8 +11,7 @@ impl App {
         self.filter.clear();
         self.rows.clear();
         self.zoom = false;
-        self.focus = None;
-        self.follow = None;
+        self.navigating();
         self.sync();
         if tab == Tab::Tasks {
             self.action(vec!["list-tasks".into()]);
@@ -95,7 +94,7 @@ impl App {
         if key == 'f' {
             args.push("--force".into());
         }
-        let mut lines = vec![label(run), format!("{} · {}", run.id, run.status)];
+        let mut lines = vec![label(run), clean(&format!("{} · {}", run.id, run.status))];
         if run.pinned {
             lines.push("Pinned for human control".into());
         }
@@ -122,6 +121,10 @@ impl App {
         };
         match self.tab {
             Tab::Tasks => {
+                if self.pending.iter().any(|args| args[0] == "list-tasks") {
+                    self.message("Refreshing tasks · try again when ready");
+                    return;
+                }
                 let Some(row) = self.tasks.iter().find(|r| r["name"] == id) else {
                     return;
                 };
@@ -147,11 +150,11 @@ impl App {
             Some(Overlay::Inputs(form)) if !form.is_choice() => &mut form.text,
             _ => return,
         };
-        target.extend(
-            clean(text)
-                .chars()
-                .take(2048usize.saturating_sub(target.chars().count())),
-        );
+        if clean(text) != text || text.chars().count() + target.chars().count() > 2048 {
+            self.message("Paste ignored · use one line up to 2048 characters");
+            return;
+        }
+        target.push_str(text);
         if matches!(self.overlay, Some(Overlay::Filter)) {
             self.sync();
         }
@@ -250,6 +253,12 @@ impl App {
             return false;
         }
         let max = self.rows.len().saturating_sub(1);
+        if matches!(
+            key,
+            K::Char(':' | '/' | '?' | 'j' | 'k') | K::Up | K::Down | K::Enter | K::F(1)
+        ) {
+            self.navigating();
+        }
         match key {
             K::Char('q') => return true,
             K::Char('?') | K::F(1) => self.overlay = Some(Overlay::Help),
@@ -273,25 +282,23 @@ impl App {
             }
             K::Esc => self.switch(Tab::Runs),
             K::Up | K::Char('k') => {
-                self.follow = None;
                 self.selected = self.selected.saturating_sub(1);
-                self.load_log();
+                self.select_log();
             }
             K::Down | K::Char('j') => {
-                self.follow = None;
                 self.selected = (self.selected + 1).min(max);
-                self.load_log();
+                self.select_log();
             }
-            K::PageUp if !self.logs.is_empty() => {
-                self.scroll = (self.scroll + 6).min(self.logs.len() - 1)
+            K::PageUp if self.log_rows > 0 => {
+                self.scroll = (self.scroll + 6).min(self.log_rows - 1)
             }
             K::PageDown => {
                 self.scroll = self.scroll.saturating_sub(6);
-                self.load_log();
+                self.next_log = Instant::now();
             }
             K::End => {
                 self.scroll = 0;
-                self.load_log();
+                self.next_log = Instant::now();
             }
             K::Enter => self.enter(),
             K::Char(c @ ('s' | 'f' | 'r' | 'p' | 'a' | 'h')) => self.control(c),

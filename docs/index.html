@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f6f7f5" />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
+    <meta
+      name="description"
+      content="Manage local dev servers across the terminal, VS Code and coding agents. Take over a temporary preview, inspect logs and stop only the services you choose."
+    />
+    <meta property="og:title" content="Runfader · Local process manager" />
+    <meta
+      property="og:description"
+      content="See what your coding agent started. Keep your preview open when the session ends."
+    />
+    <meta property="og:image" content="https://timeofanarchy.github.io/runfader/media/keep-preview.png" />
+    <meta property="og:url" content="https://timeofanarchy.github.io/runfader/" />
+    <link rel="canonical" href="https://timeofanarchy.github.io/runfader/" />
+    <title>Runfader · Local processes for developers and coding agents</title>
+    <link rel="icon" href="media/icon.png" />
+    <link rel="stylesheet" href="site.css" />
+    <script defer src="site.js"></script>
+    <noscript
+      ><style>
+        .actions,
+        #language,
+        #copy-command,
+        .switches,
+        #outcome {
+          display: none;
+        }
+        .demo-foot {
+          padding: 0;
+        }
+        .demo-foot p {
+          display: none;
+        }
+      </style></noscript
+    >
+  </head>
+  <body id="top">
+    <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6" /></symbol>
+      <symbol id="out" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13" /></symbol>
+      <symbol id="shell" viewBox="0 0 24 24">
+        <rect x="2" y="4" width="20" height="16" rx="3" />
+        <path d="m6 9 3 3-3 3m6 0h5" />
+      </symbol>
+      <symbol id="monitor" viewBox="0 0 24 24">
+        <rect x="2" y="3" width="20" height="15" rx="3" />
+        <path d="M2 8h20M6 5.5h.2M9 5.5h.2M8 21h8m-4-3v3" />
+      </symbol>
+      <symbol id="folder" viewBox="0 0 24 24">
+        <path d="M2 7V5a2 2 0 0 1 2-2h6l3 4h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Zm0 3h20" />
+      </symbol>
+      <symbol id="rotate" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 6M4 4v6h6" /></symbol>
+      <symbol id="copy" viewBox="0 0 24 24">
+        <rect x="8" y="8" width="12" height="13" rx="2" />
+        <path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" />
+      </symbol>
+    </svg>
+    <header class="wrap">
+      <a class="brand" href="#top"><img src="media/icon.png" width="35" height="35" alt="" />Runfader</a>
+      <nav>
+        <a data-ru="Видео" href="#watch">Videos</a>
+        <a data-ru="Установка" href="#install">Install</a>
+        <a
+          class="docs"
+          data-ru="Справка"
+          href="https://github.com/TimeOfAnarchy/runfader/blob/main/docs/reference.md"
+          >Docs</a
+        >
+        <a href="https://github.com/TimeOfAnarchy/runfader"
+          >GitHub <svg><use href="#out" /></svg
+        ></a>
+        <button id="language" type="button" aria-label="Переключить на русский язык">RU</button>
+      </nav>
+    </header>
+    <main>
+      <section class="hero wrap">
+        <div class="intro">
+          <p class="eyebrow" data-ru="Локальный менеджер процессов">Local process manager</p>
+          <h1>
+            <span data-ru="Чат закрыт.">Close the chat.</span><br /><em data-ru="Сервер работает."
+              >Keep the server.</em
+            >
+          </h1>
+          <p
+            class="lead"
+            data-ru="Управляйте процессами, которые вы, Codex или Claude Code запустили через Runfader. Логи, нагрузка и управление сервером доступны в терминале и VS Code."
+          >
+            See what you, Codex or Claude Code started through Runfader. Read logs, track resources and take
+            over a dev server from your terminal or VS Code.
+          </p>
+          <div class="cta">
+            <a class="button primary" href="#install"
+              ><span data-ru="Скачать CLI">Get the CLI</span><svg><use href="#arrow" /></svg
+            ></a>
+            <a
+              class="button"
+              href="https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader"
+              ><span data-ru="Для VS Code">Install in VS Code</span><svg><use href="#out" /></svg
+            ></a>
+          </div>
+          <p class="platform">Windows x64 &nbsp; / &nbsp; Linux x64 &nbsp; / &nbsp; MIT</p>
+        </div>
+        <div class="experiment">
+          <div class="demo" aria-label="Runfader interactive example" id="sandbox">
+            <div class="demo-head">
+              <svg><use href="#shell" /></svg>
+              <strong>storefront</strong>
+              <span id="session"><i></i><span data-ru="Сессия MCP">MCP session</span></span>
+            </div>
+            <div class="processes">
+              <div class="process" id="preview">
+                <svg><use href="#monitor" /></svg>
+                <div><strong>web-preview</strong><small>PID 4218 &nbsp;·&nbsp; :5173</small></div>
+                <div class="state"><i></i><span data-ru="Работает">Running</span></div>
+              </div>
+              <div class="process" id="watcher">
+                <svg><use href="#folder" /></svg>
+                <div><strong>file-watcher</strong><small>PID 4221</small></div>
+                <div class="state"><i></i><span data-ru="Работает">Running</span></div>
+              </div>
+            </div>
+            <div class="demo-foot">
+              <p
+                id="outcome"
+                role="status"
+                aria-live="polite"
+                data-ru="Оба процесса временные. Заберите превью себе и завершите сессию."
+              >
+                Both runs are temporary. Take over the preview, then end the session.
+              </p>
+              <div class="actions">
+                <button type="button" id="take" data-ru="Забрать превью">Take over preview</button>
+                <button type="button" id="end" data-ru="Завершить сессию">End session</button>
+                <button type="button" id="reset" aria-label="Reset demo" title="Reset demo">
+                  <svg><use href="#rotate" /></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+          <p
+            class="caption"
+            data-ru="Интерактивный пример в браузере. Команды на компьютере не выполняются."
+          >
+            Interactive example · Simulated in your browser. No shell access.
+          </p>
+        </div>
+      </section>
+      <section id="watch" class="band">
+        <div class="wrap films">
+          <div class="description">
+            <p class="eyebrow" data-ru="Две короткие записи">Two short recordings</p>
+            <h2 data-ru="Один проект, два интерфейса.">One project, two views.</h2>
+            <button type="button" data-film="editor" aria-pressed="true" aria-controls="editor-film">
+              <span class="film-label">VS Code <small>00:18</small></span>
+              <span
+                data-ru="Агент отключается. Временный процесс завершает работу, а превью отвечает с прежним PID."
+                >A test MCP client disconnects. Its watcher stops, and the preview answers with the same
+                PID.</span
+              >
+            </button>
+            <button type="button" data-film="terminal" aria-pressed="false" aria-controls="terminal-film">
+              <span class="film-label"><span data-ru="Терминал">Terminal</span> <small>00:19</small></span>
+              <span
+                data-ru="Посмотрите план остановки группы и проверьте, что общий сервер по-прежнему отвечает."
+                >Review a group shutdown and check that another group can still use the same server.</span
+              >
+            </button>
+          </div>
+          <div class="player">
+            <noscript><a href="media/terminal-demo.mp4">Watch the terminal demo (MP4)</a></noscript>
+            <div class="screen">
+              <video
+                id="editor-film"
+                controls
+                playsinline
+                preload="none"
+                poster="media/keep-preview.png"
+                aria-label="Take over a preview in the VS Code process map"
+                src="media/keep-preview.mp4"
+              ></video>
+              <video
+                id="terminal-film"
+                hidden
+                controls
+                playsinline
+                preload="none"
+                poster="media/terminal-demo.png"
+                aria-label="Review a group shutdown in the terminal"
+                src="media/terminal-demo.mp4"
+              ></video>
+              <button type="button" id="play" hidden>
+                <svg viewBox="0 0 24 24"><path d="M7 4v16l13-8Z" /></svg
+                ><span data-ru="Смотреть">Play demo</span>
+              </button>
+            </div>
+            <div class="alternatives">
+              <span data-ru="Видео без звука с английскими пояснениями"
+                >Silent video with on-screen instructions</span
+              ><a id="open-film" href="media/keep-preview.mp4"
+                ><span data-ru="Открыть MP4">Open MP4</span><svg><use href="#out" /></svg
+              ></a>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section id="install" class="wrap setup">
+        <div>
+          <p class="eyebrow" data-ru="Быстрый старт">Quick start</p>
+          <h2 data-ru="Начните в терминале.">Start in the terminal.</h2>
+          <p
+            data-ru="Распакуйте архив и откройте терминал в папке с программой. Запустите демо и нажмите q для завершения тестовых процессов. Для Linux нужна glibc 2.31 или новее."
+          >
+            Extract the archive, open a terminal in that folder and run the demo. Press q to clean up its
+            temporary services. Linux requires glibc 2.31 or newer.
+          </p>
+          <div class="downloads">
+            <a
+              href="https://github.com/TimeOfAnarchy/runfader/releases/latest/download/runfader-windows-x86_64.zip"
+              >Windows x64 <small>ZIP ↓</small></a
+            >
+            <a
+              href="https://github.com/TimeOfAnarchy/runfader/releases/latest/download/runfader-linux-x86_64.tar.gz"
+              >Linux x64 <small>TAR.GZ ↓</small></a
+            >
+          </div>
+          <a class="muted" href="https://github.com/TimeOfAnarchy/runfader/releases/latest"
+            ><span data-ru="Все файлы и контрольные суммы">Release notes and checksums</span
+            ><svg><use href="#out" /></svg
+          ></a>
+        </div>
+        <div class="instructions">
+          <div class="switches">
+            <button type="button" data-os="win" aria-pressed="true">PowerShell</button>
+            <button type="button" data-os="linux" aria-pressed="false">Linux</button>
+          </div>
+          <div class="command">
+            <code id="command">.\runfader.exe tui --demo</code
+            ><button type="button" id="copy-command" aria-label="Copy command">
+              <svg><use href="#copy" /></svg>
+            </button>
+          </div>
+          <span id="copy-note" role="status"></span>
+          <p
+            data-ru="Для работы со своим проектом добавьте Runfader в PATH. В папке проекта выполните команду ниже."
+          >
+            For your own project, add Runfader to PATH and run this in the project folder.
+          </p>
+          <pre><code>runfader tui</code></pre>
+          <p
+            data-ru="Нажмите «t» для выбора задачи или «:» для ввода команды. В обычном проекте «q» закроет панель и оставит процессы запущенными."
+          >
+            Press “t” to pick a task or “:” to enter a command. In a regular project, “q” closes the panel
+            and leaves services running.
+          </p>
+        </div>
+      </section>
+      <section class="wrap agent">
+        <div>
+          <h3 data-ru="Подключить агента">Connect a coding agent</h3>
+          <p
+            data-ru="Выберите доверенный проект. Runfader запускает программы с вашими правами и может передавать логи клиенту MCP."
+          >
+            Choose a trusted project. Runfader can run programs with your permissions and share their logs
+            with the MCP client.
+          </p>
+        </div>
+        <div class="connections">
+          <code>runfader connect codex</code>
+          <code>runfader connect claude</code>
+          <a href="https://github.com/TimeOfAnarchy/runfader#connect-a-coding-agent"
+            ><span data-ru="Настройка MCP">MCP setup guide</span><svg><use href="#out" /></svg
+          ></a>
+        </div>
+      </section>
+    </main>
+    <footer class="wrap">
+      <a class="brand" href="#top"><img src="media/icon.png" alt="" width="26" height="26" />Runfader</a>
+      <a href="https://github.com/TimeOfAnarchy/runfader/issues" data-ru="Сообщить о проблеме"
+        >Report an issue</a
+      >
+      <a href="https://github.com/TimeOfAnarchy/runfader/blob/main/LICENSE">MIT</a>
+      <a href="https://github.com/TimeOfAnarchy"
+        >TimeOfAnarchy <svg><use href="#out" /></svg
+      ></a>
+    </footer>
+  </body>
+</html>

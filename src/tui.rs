@@ -52,7 +52,8 @@ enum Overlay {
 
 enum Update {
     Snapshot(Result<Snapshot>),
-    Action(Vec<String>, Result<Value>),
+    Log(String, Result<String>),
+    Action(Vec<String>, u64, Result<Value>),
 }
 
 struct App {
@@ -67,7 +68,12 @@ struct App {
     selected: usize,
     logs: Vec<String>,
     log_id: String,
+    reading: bool,
+    next_log: Instant,
     scroll: usize,
+    log_rows: usize,
+    navigation: u64,
+    loaded: bool,
     zoom: bool,
     pending: HashSet<Vec<String>>,
     focus: Option<String>,
@@ -94,7 +100,12 @@ impl App {
             overlay: None,
             logs: Vec::new(),
             log_id: String::new(),
+            reading: false,
+            next_log: Instant::now(),
             scroll: 0,
+            log_rows: 0,
+            navigation: 0,
+            loaded: false,
             zoom: false,
             pending: HashSet::new(),
             focus: None,
@@ -154,23 +165,44 @@ impl App {
         self.selected = keep
             .and_then(|id| self.rows.iter().position(|k| k == &id))
             .unwrap_or_else(|| self.selected.min(self.rows.len().saturating_sub(1)));
-        self.load_log();
+        self.select_log();
     }
-    fn load_log(&mut self) {
+    fn select_log(&mut self) {
         let id = self.run().map(|r| r.id.clone()).unwrap_or_default();
         if self.log_id != id {
             self.scroll = 0;
+            self.log_rows = 0;
             self.logs.clear();
             self.log_id = id;
+            self.next_log = Instant::now();
         }
-        let Some(run) = self.run() else {
+        if self.log_id.is_empty() {
             self.zoom = false;
+        }
+    }
+
+    fn read_tail(&mut self) {
+        if self.reading || self.scroll > 0 || Instant::now() < self.next_log {
+            return;
+        }
+        let Some(run) = self.run().cloned() else {
             return;
         };
-        if self.scroll > 0 {
+        self.reading = true;
+        self.next_log = Instant::now() + Duration::from_millis(750);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = logstore::bounded_plain_tail(&run, 32 * 1024);
+            let _ = tx.send(Update::Log(run.id, result));
+        });
+    }
+
+    fn show_tail(&mut self, result: Result<String>) {
+        if result.is_err() && !self.logs.is_empty() {
+            self.message("Log temporarily unavailable · showing last output");
             return;
         }
-        self.logs = match logstore::bounded_plain_tail(run, 32 * 1024) {
+        self.logs = match result {
             Ok(text) => text
                 .lines()
                 .rev()
@@ -184,6 +216,7 @@ impl App {
         };
     }
     fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        self.loaded = true;
         self.samples
             .retain(|id, _| snapshot.metrics.contains_key(id));
         for run in &snapshot.runs {
@@ -199,6 +232,7 @@ impl App {
         if self.focus.is_none()
             && self.tab == Tab::Runs
             && let Some(id) = self.current()
+            && self.overlay.is_none()
             && (self.zoom || self.follow.as_deref() == Some(id))
             && snapshot
                 .get(id)
@@ -225,15 +259,24 @@ impl App {
     fn action(&mut self, args: Vec<String>) {
         self.submit(args, None);
     }
+    fn navigating(&mut self) {
+        self.navigation = self.navigation.wrapping_add(1);
+        self.focus = None;
+        self.follow = None;
+    }
     fn submit(&mut self, args: Vec<String>, input: Option<Value>) {
         if self.pending.len() >= 8 || !self.pending.insert(args.clone()) {
             self.message("Action already pending or queue full");
             return;
         }
         let (project, tx) = (self.project.clone(), self.tx.clone());
+        if matches!(args[0].as_str(), "run" | "run-task" | "restart") {
+            self.navigating();
+        }
+        let navigation = self.navigation;
         thread::spawn(move || {
             let result = data::execute(&project, &args, input);
-            let _ = tx.send(Update::Action(args, result));
+            let _ = tx.send(Update::Action(args, navigation, result));
         });
     }
     fn receive(&mut self, update: Update) {
@@ -245,11 +288,23 @@ impl App {
                     Err(e) => self.message(format!("Refresh failed · {e:#}")),
                 }
             }
-            Update::Action(args, result) => {
+            Update::Log(id, result) => {
+                self.reading = false;
+                if self.log_id == id && self.scroll == 0 {
+                    self.show_tail(result);
+                }
+            }
+            Update::Action(args, navigation, result) => {
                 self.pending.remove(&args);
                 self.next = Instant::now();
                 match result {
-                    Err(e) => self.message(format!("{e:#}")),
+                    Err(e) => {
+                        if args[0] == "list-tasks" {
+                            self.tasks.clear();
+                            self.sync();
+                        }
+                        self.message(format!("{e:#}"));
+                    }
                     Ok(value) if args[0] == "list-tasks" => {
                         if let Some(warning) = value["warning"].as_str() {
                             self.message(warning);
@@ -258,8 +313,15 @@ impl App {
                         self.sync();
                     }
                     Ok(value) if args[0] == "health" => {
+                        if self.current() != Some(&args[1]) || navigation != self.navigation {
+                            return;
+                        }
                         if value["ready"] == true {
-                            self.message("Health check passed");
+                            let probe = value["http_status"]
+                                .as_u64()
+                                .map_or_else(|| "TCP".into(), |code| format!("HTTP {code}"));
+                            let address = value["address"].as_str().unwrap_or_default();
+                            self.message(format!("Health check passed · {probe} · {address}"));
                         } else {
                             self.message(format!(
                                 "Not ready · {}",
@@ -270,7 +332,8 @@ impl App {
                     Ok(value)
                         if args[0] == "down" && args.get(2).is_some_and(|s| s == "--plan") =>
                     {
-                        if self.tab == Tab::Groups
+                        if navigation == self.navigation
+                            && self.tab == Tab::Groups
                             && self.current() == Some(&args[1])
                             && self.overlay.is_none()
                         {
@@ -278,7 +341,10 @@ impl App {
                         }
                     }
                     Ok(value) => {
-                        if matches!(args[0].as_str(), "run" | "run-task" | "restart") {
+                        if navigation == self.navigation
+                            && self.overlay.is_none()
+                            && matches!(args[0].as_str(), "run" | "run-task" | "restart")
+                        {
                             self.focus = value["id"]
                                 .as_str()
                                 .or_else(|| value["runs"].as_array()?.last()?["id"].as_str())
@@ -314,13 +380,20 @@ pub fn show(project: Project, once: bool) -> Result<()> {
     let mut app = App::new(project, tx);
     if once {
         app.apply_snapshot(Snapshot::read(&app.project)?);
+        if let Some(run) = app.run() {
+            app.show_tail(logstore::bounded_plain_tail(run, 32 * 1024));
+        }
         let mut term = Terminal::new(TestBackend::new(112, 30))?;
-        term.draw(|frame| view::draw(frame, &app))?;
+        term.draw(|frame| view::draw(frame, &mut app))?;
         let buffer = term.backend().buffer();
         for y in 0..buffer.area.height {
-            let line: String = (0..buffer.area.width)
-                .map(|x| buffer[(x, y)].symbol())
-                .collect();
+            let mut line = String::new();
+            let mut x = 0;
+            while x < buffer.area.width {
+                let part = buffer[(x, y)].symbol();
+                line.push_str(part);
+                x += unicode_width::UnicodeWidthStr::width(part).max(1) as u16;
+            }
             println!("{}", line.trim_end());
         }
         return Ok(());
@@ -335,10 +408,18 @@ pub fn show(project: Project, once: bool) -> Result<()> {
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     term.clear()?;
     let mut dirty = true;
+    let mut closing = false;
+    let mut visible = false;
     loop {
         for update in rx.try_iter() {
             app.receive(update);
             dirty = true;
+        }
+        if closing && app.pending.is_empty() {
+            break;
+        }
+        if visible {
+            app.read_tail();
         }
         if app
             .notice
@@ -357,15 +438,30 @@ pub fn show(project: Project, once: bool) -> Result<()> {
             });
         }
         if dirty {
-            term.draw(|frame| view::draw(frame, &app))?;
+            term.draw(|frame| {
+                visible = view::fits(frame.area());
+                view::draw(frame, &mut app)
+            })?;
             dirty = false;
         }
         if event::poll(Duration::from_millis(90))? {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    if app.key(key) {
+                    if closing {
+                        continue;
+                    }
+                    if !visible
+                        && !matches!(
+                            key.code,
+                            event::KeyCode::Char('q' | 'c') | event::KeyCode::Esc
+                        )
+                    {
+                        continue;
+                    }
+                    if (!visible && key.code == event::KeyCode::Char('q')) || app.key(key) {
                         if app.demo && !app.pending.is_empty() {
-                            app.message("Finishing demo action · press q again when it completes");
+                            closing = true;
+                            app.message("Finishing demo action before cleanup…");
                             dirty = true;
                             continue;
                         }
@@ -373,7 +469,7 @@ pub fn show(project: Project, once: bool) -> Result<()> {
                     }
                     dirty = true;
                 }
-                Event::Paste(value) => {
+                Event::Paste(value) if visible && !closing => {
                     app.paste(&value);
                     dirty = true;
                 }

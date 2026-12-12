@@ -10,7 +10,6 @@ const { runStatus } = require('./run-status');
 const { historyTasks, runCount, clearHistory } = require('./history');
 const { dashboards } = require('./dashboard');
 const { formatUsage } = require('./workspace-map');
-const peers = require('./peers');
 const { planLines, explainLines, doctorLines, describeHealth } = require('./diagnostics');
 const ru = vscode.env.language.startsWith('ru');
 const ui = (en, translated) => (ru ? translated : en);
@@ -50,6 +49,7 @@ function activate(context) {
   );
   const changed = new vscode.EventEmitter();
   const watched = new Map();
+  const retryWatchAfter = new Map();
   const demos = new WeakSet();
   const peerDirectory = path.join(context.globalStorageUri.fsPath, 'open-folders');
   const metrics = new Map();
@@ -222,7 +222,13 @@ function activate(context) {
           const id = folder.uri.toString();
           const prior = cache.get(id);
           const external = demos.has(folder) || folder.peer;
-          if (!external && (!watched.has(id) || !prior || retryFolders.has(id))) return schedule();
+          if (!external && (!prior || retryFolders.has(id))) return schedule();
+          // Recursive watchers are unavailable on some filesystems. The
+          // regular activity tick also drives polling in that case.
+          if (!external && !watched.has(id)) {
+            schedule();
+            if (!view.visible && !board.isVisible(folder)) return;
+          }
           if (!external && !prior.some((r) => isLive(r.status))) {
             metrics.delete(id);
             return;
@@ -269,10 +275,11 @@ function activate(context) {
 
   async function readSnapshots() {
     const folders = workspaces();
-    for (const [id, watcher] of watched) {
+    for (const id of new Set([...watched.keys(), ...retryWatchAfter.keys(), ...cache.keys()])) {
       if (!folders.some((f) => f.uri.toString() === id)) {
-        watcher.close();
+        watched.get(id)?.close();
         watched.delete(id);
+        retryWatchAfter.delete(id);
         warnings.delete(id);
         retryFolders.delete(id);
       }
@@ -280,39 +287,56 @@ function activate(context) {
     const results = await Promise.allSettled(
       folders.map(async (folder) => {
         const id = folder.uri.toString();
-        if (!watched.has(id)) {
+        if (!watched.has(id) && Date.now() >= (retryWatchAfter.get(id) || 0)) {
           const location = await cli(folder, 'location');
           if (!closed && !watched.has(id)) {
-            const watcher = fs.watch(
-              location,
-              { recursive: true },
-              (event, filename) => {
-                const file = String(filename || '');
-                const base = path.basename(file);
-                if (
-                  !file ||
-                  (event === 'rename' && file === base && base.startsWith('r-')) ||
-                  ['state.json', 'final.json', 'stop.json', 'force.json', 'handoff.json', 'pinned',
-                    'groups.json', 'log-warning.json', 'adopted.json', 'restart.json'].includes(base)
-                )
-                  schedule();
-                if (
-                  logSession?.folder.uri.toString() === id &&
-                  (!file ||
-                    (['output.log', 'state.json', 'final.json'].includes(base) &&
-                      path.basename(path.dirname(file)) === logSession.id))
-                ) {
-                  queueLog(logSession);
-                }
-              },
-            );
-            watcher.on('error', (error) => {
-              watcher.close();
-              watched.delete(id);
-              warnings.set(id, error.message);
-              schedule();
-            });
-            watched.set(id, watcher);
+            const fallback = (error) => {
+              retryWatchAfter.set(id, Date.now() + 30000);
+              diagnostics.appendLine(`Polling ${folder.name} · ${error.message}`);
+            };
+            const changedFile = (event, filename) => {
+              const file = String(filename || '');
+              const base = path.basename(file);
+              if (
+                !file ||
+                (event === 'rename' && file === base && base.startsWith('r-')) ||
+                [
+                  'state.json',
+                  'final.json',
+                  'stop.json',
+                  'force.json',
+                  'handoff.json',
+                  'pinned',
+                  'groups.json',
+                  'log-warning.json',
+                  'adopted.json',
+                  'restart.json',
+                ].includes(base)
+              )
+                schedule();
+              if (
+                logSession?.folder.uri.toString() === id &&
+                (!file ||
+                  (['output.log', 'state.json', 'final.json'].includes(base) &&
+                    path.basename(path.dirname(file)) === logSession.id))
+              ) {
+                queueLog(logSession);
+              }
+            };
+            try {
+              const watcher = fs.watch(location, { recursive: true }, changedFile);
+              watcher.on('error', (error) => {
+                if (closed || watched.get(id) !== watcher) return;
+                watcher.close();
+                watched.delete(id);
+                fallback(error);
+                schedule();
+              });
+              watched.set(id, watcher);
+              retryWatchAfter.delete(id);
+            } catch (error) {
+              fallback(error);
+            }
           }
         }
         return [folder, await cli(folder, 'ps')];
@@ -332,8 +356,15 @@ function activate(context) {
       return [folder, cache.get(id) || []];
     });
     status.update(snapshots, cache);
-    cache.clear();
-    for (const [folder, runs] of snapshots) cache.set(folder.uri.toString(), runs);
+    for (const id of cache.keys()) {
+      if (!folders.some((f) => f.uri.toString() === id)) cache.delete(id);
+    }
+    // A failed initial read is not an empty project. Otherwise the first
+    // successful retry raises notifications for old agent failures.
+    for (const [folder, runs] of snapshots) {
+      const id = folder.uri.toString();
+      if (!retryFolders.has(id)) cache.set(id, runs);
+    }
     changed.fire();
     board.updateAll();
     if (logSession?.followName) {

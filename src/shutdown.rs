@@ -61,12 +61,7 @@ fn hook(
     env: Option<&[(OsString, OsString)]>,
     writer: &PipeWriter,
 ) -> Result<Box<dyn ChildWrapper>> {
-    let path = Path::new(&argv[0]);
-    let exe = if path.is_relative() && path.components().count() > 1 {
-        run.cwd.join(path)
-    } else {
-        path.to_owned()
-    };
+    let exe = crate::environment::program(&argv[0], &run.cwd, crate::environment::saved_path(env));
     let out = writer.try_clone()?;
     let err = writer.try_clone()?;
     let mut command = CommandWrap::with_new(exe, |cmd| {

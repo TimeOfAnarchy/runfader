@@ -1,7 +1,7 @@
 {
   "name": "runfader",
   "displayName": "Runfader — Agent Task Console",
-  "description": "See which dev servers and tasks your coding agents started. Read their logs and manage the same runs from VS Code, the CLI, or MCP.",
+  "description": "Track dev servers across VS Code and the terminal. See logs, CPU and memory, and take over a preview started by Codex or Claude Code.",
   "version": "0.14.0",
   "icon": "media/runfader.png",
   "publisher": "timeofanarchy",
@@ -10,11 +10,11 @@
     "type": "git",
     "url": "https://github.com/TimeOfAnarchy/runfader.git"
   },
-  "homepage": "https://github.com/TimeOfAnarchy/runfader#readme",
+  "homepage": "https://timeofanarchy.github.io/runfader/",
   "bugs": {
     "url": "https://github.com/TimeOfAnarchy/runfader/issues"
   },
-  "keywords": ["process manager", "MCP", "Codex", "Claude Code", "tasks", "dev servers", "Docker Compose", "Makefile", "monitoring"],
+  "keywords": ["process manager", "MCP", "Codex", "Claude Code", "tasks", "dev servers", "Docker Compose", "Makefile", "monitoring", "terminal", "TUI"],
   "engines": {
     "vscode": "^1.96.0"
   },

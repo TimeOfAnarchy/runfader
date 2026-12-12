@@ -3,8 +3,8 @@
   "name": "runfader",
   "display_name": "Runfader",
   "version": "0.14.0",
-  "description": "Run local dev servers, follow logs and manage shared tasks with coding agents and VS Code.",
-  "long_description": "Use one project folder across your MCP client, the Runfader CLI and the optional VS Code extension. Discover tasks, start a development stack, wait for a port or log line, and inspect live CPU and memory. Pin a service in VS Code to protect it from agent restarts.\n\nIncludes binaries for Windows x64 and Linux x64 (glibc 2.31 or newer). Select a trusted project. Runfader can execute commands as your user and return local logs to your MCP client. The selected folder scopes process tracking and does not sandbox commands.",
+  "description": "Run dev servers, inspect logs and share tasks across your terminal, VS Code and coding agents.",
+  "long_description": "Use one project folder across your MCP client, terminal and VS Code. Run a test with check, inspect failures with summary or use wait_group to monitor a stack. Keep a temporary preview running by taking it over from your terminal or the editor.\n\nIncludes binaries for Windows x64 and Linux x64 (glibc 2.31 or newer). Choose a trusted project. Commands run with your local permissions and the MCP client can receive process logs. The selected folder scopes tracking and provides no sandbox.",
   "author": {
     "name": "TimeOfAnarchy",
     "url": "https://github.com/TimeOfAnarchy"
@@ -13,12 +13,13 @@
     "type": "git",
     "url": "https://github.com/TimeOfAnarchy/runfader.git"
   },
-  "homepage": "https://github.com/TimeOfAnarchy/runfader",
+  "homepage": "https://timeofanarchy.github.io/runfader/",
   "documentation": "https://github.com/TimeOfAnarchy/runfader/blob/main/docs/reference.md#agents",
   "support": "https://github.com/TimeOfAnarchy/runfader/issues",
   "license": "MIT",
   "icon": "icon.png",
   "screenshots": [
+    "terminal.png",
     "all-projects.png"
   ],
   "server": {
@@ -115,7 +116,7 @@
     },
     {
       "name": "up",
-      "description": "Start a service or group with its dependencies."
+      "description": "Start a service or group and optionally wait for the first failure."
     },
     {
       "name": "explain",

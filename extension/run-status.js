@@ -28,17 +28,23 @@ function runStatus(vscode, ui, openLog, reportError) {
       const problem = r => r.status === 'failed' || r.status === 'lost';
       const knownFailures = new Set(prior?.filter(problem).map(r => r.id));
       const superseded = new Set(runs.map(r => r.previous).filter(Boolean));
-      const names = new Set();
+      const seen = new Set();
       // ps lists the newest generation first within each project.
       for (const run of runs) {
         if (live(run.status)) active++;
+        const key = run.name
+          ? JSON.stringify(run.name)
+          : run.argv
+            ? JSON.stringify([run.cwd, run.argv])
+            : run.id;
         if (problem(run)) {
-          if (!superseded.has(run.id) && !(run.name && names.has(run.name))) failed++;
-          if (prior && run.actor === 'agent' && !knownFailures.has(run.id)) {
+          const current = run.status === 'lost' || (!seen.has(key) && !superseded.has(run.id));
+          if (current) failed++;
+          if (current && prior && run.actor === 'agent' && !knownFailures.has(run.id)) {
             notify(folder, run).catch(reportError);
           }
         }
-        if (run.name) names.add(run.name);
+        seen.add(key);
       }
     }
     if (!active && !failed) {

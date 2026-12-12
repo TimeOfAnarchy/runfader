@@ -81,3 +81,21 @@ test('losing a silent supervisor counts and notifies once', () => {
   assert.equal(messages.length, 1);
   assert.match(messages[0].message, /Supervisor lost/);
 });
+
+test('successful retries clear old failures for identical commands only', () => {
+  const { item, refresh, messages } = monitor();
+  refresh([backend, []]);
+  const check = (id, status, dir = 'api') => ({
+    ...run(id, status, null),
+    cwd: dir,
+    argv: ['node', 'test.js'],
+  });
+  refresh([
+    backend,
+    [check('new', 'exited'), check('prior', 'failed'), check('other', 'failed', 'worker')],
+  ]);
+  assert.equal(item.text, '$(play) 0 · $(error) 1');
+  assert.equal(messages.length, 1);
+  refresh([backend, [check('new', 'exited'), check('lost', 'lost')]]);
+  assert.equal(item.text, '$(play) 0 · $(error) 1');
+});

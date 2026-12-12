@@ -106,6 +106,11 @@ const exe = path.resolve(
     await has('0 pinned');
     await key('s');
     await has('Stop this run');
+    await resize(35, 12);
+    await has('resize');
+    await key('y');
+    await resize(118, 30);
+    await has('Stop this run');
     await key('n');
     check.equal((await cli('ps', '--active-only')).length, 2);
     await key('\r');
@@ -174,6 +179,42 @@ const exe = path.resolve(
     await has('File path');
     await key('foo.js\r');
     await has('second-hello-foo.js');
+    // Completing a delayed launch must not override a newer tab selection.
+    const portSource = require('node:net').createServer().listen(0, '127.0.0.1');
+    await require('node:events').once(portSource, 'listening');
+    const port = portSource.address().port;
+    await new Promise((resolve) => portSource.close(resolve));
+    const late = {
+      argv: [
+        process.execPath,
+        '-e',
+        "setTimeout(()=>{require('net').createServer(c=>c.end()).listen(+process.argv[1],'127.0.0.1');console.log('BEGIN'+'x'.repeat(3600)+'END-LINE')},1600)",
+        String(port),
+      ],
+      ready_tcp: port,
+    };
+    await fs.writeFile(path.join(cwd, 'runfader.json'), JSON.stringify({ services: { late } }));
+    await key('t');
+    await has('late');
+    await key('/late\r');
+    await key('\r');
+    await until(async () => (await cli('ps', '--active-only')).length === 1, 'delayed task');
+    await key('4');
+    await has('Run history');
+    await until(async () => (await cli('health', 'late')).ready, 'delayed readiness');
+    await sleep(900);
+    check.ok(screen().includes('Run history'), 'a late action changed the selected tab');
+    await key('1');
+    await has('END-LINE');
+    await key('\r');
+    await has('END-LINE');
+    for (let i = 0; i < 5 && !screen().includes('BEGIN'); i++) await key('\x1b[5~');
+    await has('BEGIN');
+    await key('\x1b[F');
+    await has('END-LINE');
+    await key('\x1b');
+    await cli('down', 'late');
+    await has('No active runs');
     const survivor = await cli(
       '--agent',
       '--session',
@@ -230,7 +271,7 @@ const exe = path.resolve(
       await waitForDemo('1 active');
       example.write('1h');
       await waitForDemo('Health check passed');
-      example.write('q');
+      example.write('hq');
       for (let i = 0; i < 100 && !demoExit; i++) await sleep(100);
       check.equal(demoExit?.exitCode, 0);
       check.equal((await cli('ps', survivor.id)).status, 'running');

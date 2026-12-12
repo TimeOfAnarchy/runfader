@@ -21,23 +21,28 @@ async function newDemo(binary, ui) {
   const argv = (role) => [binary, 'demo-process', role, String(port)];
   const write = (file, object) =>
     fs.writeFile(path.join(dir, file), JSON.stringify(object, null, 2), { flag: 'wx' });
-  await write('runfader.json', {
-    services: {
-      dev: { depends_on: ['worker'] },
-      review: { depends_on: ['preview'] },
-      worker: { argv: argv('worker'), depends_on: ['preview'] },
-      preview: { argv: argv('preview'), ready_tcp: port, ready_http: { path: '/health' } },
-    },
-  });
-  await write('runfader.map.json', {
-    nodes: {
-      dev: { label: ui('Dev stack', 'Разработка') },
-      review: { label: ui('Review', 'Просмотр') },
-      preview: { label: ui('Web preview', 'Веб-превью') },
-      worker: { label: ui('Worker', 'Воркер') },
-    },
-  });
-  return dir;
+  try {
+    await write('runfader.json', {
+      services: {
+        dev: { depends_on: ['worker'] },
+        review: { depends_on: ['preview'] },
+        worker: { argv: argv('worker'), depends_on: ['preview'] },
+        preview: { argv: argv('preview'), ready_tcp: port, ready_http: { path: '/health' } },
+      },
+    });
+    await write('runfader.map.json', {
+      nodes: {
+        dev: { label: ui('Dev stack', 'Разработка') },
+        review: { label: ui('Review', 'Просмотр') },
+        preview: { label: ui('Web preview', 'Веб-превью') },
+        worker: { label: ui('Worker', 'Воркер') },
+      },
+    });
+    return dir;
+  } catch (error) {
+    await removeProject(dir);
+    throw error;
+  }
 }
 
 function tutorial(graph, state) {
@@ -106,21 +111,29 @@ async function advance(folder, state, cli, previewDown) {
   }
 }
 
+async function intact(root) {
+  const original = created.get(key(root));
+  if (!original) return false;
+  const meta = await fs.lstat(root, { bigint: true }).catch((error) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (meta?.isDirectory() && meta.dev === original.dev && meta.ino === original.ino) return true;
+  created.delete(key(root));
+  return false;
+}
+
+async function removeProject(root) {
+  if (!(await intact(root))) return;
+  await fs.rm(root, { recursive: true, maxRetries: 4, retryDelay: 100 });
+  created.delete(key(root));
+}
+
 async function disposeDemo(folder, cli) {
   const root = folder.uri.fsPath;
-  const original = created.get(key(root));
-  if (!original) return;
-  const intact = async () => {
-    const meta = await fs.lstat(root, { bigint: true });
-    return meta.isDirectory() && meta.dev === original.dev && meta.ino === original.ino;
-  };
-  if (!(await intact())) return;
+  if (!(await intact(root))) return;
   // Only the demo's private state directory can be addressed by this CLI.
   for (const run of await cli(folder, 'ps', '--active-only'))
     await cli(folder, 'stop', run.id, '--force');
-  if ((await cli(folder, 'ps', '--active-only')).length === 0 && (await intact())) {
-    created.delete(key(root));
-    await fs.rm(root, { recursive: true, maxRetries: 4, retryDelay: 100 });
-  }
+  if ((await cli(folder, 'ps', '--active-only')).length === 0) await removeProject(root);
 }
 module.exports = { newDemo, tutorial, advance, disposeDemo };

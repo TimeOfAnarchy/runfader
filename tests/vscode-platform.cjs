@@ -95,6 +95,11 @@ exports.run = async () => {
     uri: vscode.Uri.file(path.join(root, 'sibling')),
   };
   await fs.mkdir(sibling.uri.fsPath);
+  const polling = {
+    name: 'polling',
+    uri: vscode.Uri.file(path.join(root, 'polling')),
+  };
+  await fs.mkdir(polling.uri.fsPath);
   const registry = path.join(
     process.env.RUNFADER_TEST_PROFILE,
     'User',
@@ -165,6 +170,45 @@ exports.run = async () => {
     await until(() => guide?.step === 'start');
     check.equal(graph.nodes.length, 4);
     check.ok(demo.webview.html.includes('id="next-step"'));
+    // Restrict the simulated failure to this new test folder's own state path.
+    const native = require('node:fs');
+    const watch = native.watch;
+    const storage = await cli(polling, 'location');
+    let attempts = 0;
+    try {
+      native.watch = function (file, ...args) {
+        if (file !== storage) return watch.call(this, file, ...args);
+        attempts++;
+        throw Error('Recursive watcher unavailable in test');
+      };
+      check.ok(vscode.workspace.updateWorkspaceFolders(2, 0, polling));
+      await until(() => attempts > 0);
+      const observed = await cli(
+        polling,
+        'run',
+        '--name',
+        'observed',
+        '--',
+        bin,
+        'demo-process',
+        'worker',
+        '1234',
+      );
+      await until(() =>
+        api.provider
+          .getChildren({ kind: 'folder', folder: polling })
+          .some((row) => row.kind === 'active' && row.items.some((r) => r.id === observed.id)),
+      );
+      await cli(polling, 'stop', observed.id, '--force');
+      await until(() =>
+        api.provider
+          .getChildren({ kind: 'folder', folder: polling })
+          .some((row) => row.kind === 'history' && row.items.some((r) => r.id === observed.id)),
+      );
+      check.equal(attempts, 1);
+    } finally {
+      native.watch = watch;
+    }
     await fs.writeFile(
       process.env.RUNFADER_TEST_RESULT,
       JSON.stringify({
@@ -173,6 +217,7 @@ exports.run = async () => {
         projects: graph.projects?.length || folders.length,
         metrics: sampledProcesses,
         siblingWindow: true,
+        polling: true,
         guide: guide.step,
         clients: 2,
       }),
@@ -181,7 +226,7 @@ exports.run = async () => {
     await peer?.dispose();
     demo?.dispose();
     panel?.dispose();
-    for (const folder of [...folders, sibling])
+    for (const folder of [...folders, sibling, polling])
       for (const run of await cli(folder, 'ps', '--active-only'))
         await cli(folder, 'stop', run.id, '--force');
   }

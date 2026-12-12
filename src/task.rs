@@ -5,9 +5,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs, io,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::OnceLock,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
     thread,
 };
 
@@ -34,91 +33,147 @@ pub(crate) struct Step {
     pub env: BTreeMap<String, String>,
 }
 
+// Both catalog resolution and replayed recipes can contain long chains.
+// Keep traversal state on the heap and report cycles before launching anything.
+pub(super) fn walk(root: &str, mut visit: impl FnMut(&str) -> Result<Vec<String>>) -> Result<()> {
+    let mut done = BTreeSet::new();
+    let mut path = BTreeSet::new();
+    let mut stack = vec![(root.to_owned(), false)];
+    while let Some((name, leaving)) = stack.pop() {
+        if leaving {
+            path.remove(&name);
+            done.insert(name);
+        } else if !done.contains(&name) {
+            ensure!(path.insert(name.clone()), "task dependency cycle at {name}");
+            let deps = visit(&name)?;
+            stack.push((name, true));
+            stack.extend(deps.into_iter().rev().map(|d| (d, false)));
+        }
+    }
+    Ok(())
+}
+
 impl Recipe {
-    fn validate(
-        &self,
-        name: &str,
-        visiting: &mut BTreeSet<String>,
-        done: &mut BTreeSet<String>,
-    ) -> Result<()> {
-        if done.contains(name) {
-            return Ok(());
-        }
-        ensure!(
-            visiting.insert(name.into()),
-            "cycle in task dependencies at {name}"
-        );
-        let node = self
-            .nodes
-            .get(name)
-            .with_context(|| format!("unknown task {name}"))?;
-        ensure!(
-            !node.argv.is_empty() || !node.deps.is_empty(),
-            "task {name} has no command or dependencies"
-        );
-        ensure!(
-            node.cwd.is_absolute() && node.cwd.is_dir(),
-            "invalid task directory for {name}: {}",
-            node.cwd.display()
-        );
-        for dep in &node.deps {
-            self.validate(dep, visiting, done)?;
-        }
-        visiting.remove(name);
-        done.insert(name.into());
-        Ok(())
+    fn validate(&self) -> Result<()> {
+        walk(&self.root, |name| {
+            let node = self
+                .nodes
+                .get(name)
+                .with_context(|| format!("unknown task {name}"))?;
+            ensure!(
+                !node.argv.is_empty() || !node.deps.is_empty(),
+                "task {name} has no command or dependencies"
+            );
+            ensure!(
+                node.cwd.is_absolute() && node.cwd.is_dir(),
+                "invalid task directory for {name}: {}",
+                node.cwd.display()
+            );
+            Ok(node.deps.clone())
+        })
     }
 
-    fn execute(&self, name: &str, results: &BTreeMap<String, OnceLock<i32>>) -> i32 {
-        *results[name].get_or_init(|| {
-            let node = &self.nodes[name];
-            if node.sequence || node.deps.len() <= 1 {
-                for dep in &node.deps {
-                    let code = self.execute(dep, results);
-                    if code != 0 {
-                        return code;
+    fn execute(&self) -> Result<i32> {
+        // Each continuation resumes at the first dependency it still needs.
+        // Start parallel children together and share one result per task label.
+        let root = self.root.as_str();
+        let mut started = BTreeSet::from([root]);
+        let mut ready = vec![(root, 0)];
+        let mut waiters: BTreeMap<&str, Vec<(&str, usize)>> = BTreeMap::new();
+        let mut results = BTreeMap::new();
+        let mut children: Vec<(&str, Child)> = Vec::new();
+        let mut finished = Vec::new();
+        loop {
+            while let Some((name, index)) = ready.pop() {
+                let step = &self.nodes[name];
+                if index == 0 && !step.sequence {
+                    for dep in step.deps.iter().rev() {
+                        if started.insert(dep) {
+                            ready.push((dep, 0));
+                        }
                     }
                 }
-            } else {
-                let code = thread::scope(|scope| {
-                    let jobs: Vec<_> = node
-                        .deps
-                        .iter()
-                        .map(|dep| scope.spawn(move || self.execute(dep, results)))
-                        .collect();
-                    jobs.into_iter()
-                        .map(|j| j.join().unwrap_or(1))
-                        .find(|c| *c != 0)
-                        .unwrap_or(0)
-                });
-                if code != 0 {
-                    return code;
+                if let Some(dep) = step.deps.get(index) {
+                    if let Some(&code) = results.get(dep.as_str()) {
+                        if step.sequence && code != 0 {
+                            finished.push((name, code));
+                        } else {
+                            ready.push((name, index + 1));
+                        }
+                    } else {
+                        waiters.entry(dep).or_default().push((name, index));
+                        if started.insert(dep) {
+                            ready.push((dep, 0));
+                        }
+                    }
+                    continue;
+                }
+                if let Some(code) = step
+                    .deps
+                    .iter()
+                    .map(|d| results[d.as_str()])
+                    .find(|code| *code != 0)
+                {
+                    finished.push((name, code));
+                } else if step.argv.is_empty() {
+                    finished.push((name, 0));
+                } else {
+                    println!("[Runfader] {name}");
+                    match step.spawn() {
+                        Ok(child) => children.push((name, child)),
+                        Err(e) => {
+                            eprintln!("{name}: {e}");
+                            finished.push((name, 1));
+                        }
+                    }
                 }
             }
-            let Some(program) = node.argv.first() else {
-                return 0;
-            };
-            println!("[Runfader] {name}");
-            let path = Path::new(program);
-            let exe = if path.is_relative() && path.components().count() > 1 {
-                node.cwd.join(path)
-            } else {
-                path.to_owned()
-            };
-            match Command::new(exe)
-                .args(&node.argv[1..])
-                .envs(&node.env)
-                .current_dir(&node.cwd)
-                .stdin(Stdio::null())
-                .status()
-            {
-                Ok(s) => s.code().unwrap_or(1),
-                Err(e) => {
-                    eprintln!("{name}: {e}");
-                    1
+
+            if finished.is_empty() {
+                ensure!(!children.is_empty(), "task graph cannot make progress");
+                if children.len() == 1 {
+                    let (name, child) = &mut children[0];
+                    finished.push((*name, child.wait()?.code().unwrap_or(1)));
+                    children.clear();
+                } else {
+                    for i in (0..children.len()).rev() {
+                        if let Some(status) = children[i].1.try_wait()? {
+                            let (name, _) = children.swap_remove(i);
+                            finished.push((name, status.code().unwrap_or(1)));
+                        }
+                    }
+                    if finished.is_empty() {
+                        thread::sleep(std::time::Duration::from_millis(20));
+                    }
                 }
             }
-        })
+            for (name, code) in finished.drain(..) {
+                if name == root {
+                    return Ok(code);
+                }
+                results.insert(name, code);
+                if let Some(parents) = waiters.remove(name) {
+                    ready.extend(parents);
+                }
+            }
+        }
+    }
+}
+
+impl Step {
+    fn spawn(&self) -> io::Result<Child> {
+        let path = self
+            .env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.as_ref());
+        let exe = crate::environment::program(&self.argv[0], &self.cwd, path);
+        Command::new(exe)
+            .args(&self.argv[1..])
+            .envs(&self.env)
+            .current_dir(&self.cwd)
+            .stdin(Stdio::null())
+            .spawn()
     }
 }
 
@@ -134,7 +189,7 @@ pub(crate) fn launch_recipe(
     actor: Actor,
     recipe: Recipe,
 ) -> Result<Run> {
-    recipe.validate(&recipe.root, &mut BTreeSet::new(), &mut BTreeSet::new())?;
+    recipe.validate()?;
     let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&recipe)?));
     let _guard = project.exclusive()?;
     let dir = project.storage.join("tasks");
@@ -187,16 +242,10 @@ fn load(project: &Project, digest: &str) -> Result<Recipe> {
     );
     let recipe: Recipe =
         serde_json::from_reader(fs::File::open(project.storage.join("tasks").join(digest))?)?;
-    recipe.validate(&recipe.root, &mut BTreeSet::new(), &mut BTreeSet::new())?;
+    recipe.validate()?;
     Ok(recipe)
 }
 
 pub fn execute(project: &Project, digest: &str) -> Result<i32> {
-    let recipe = load(project, digest)?;
-    let results = recipe
-        .nodes
-        .keys()
-        .map(|key| (key.clone(), OnceLock::new()))
-        .collect();
-    Ok(recipe.execute(&recipe.root, &results))
+    load(project, digest)?.execute()
 }

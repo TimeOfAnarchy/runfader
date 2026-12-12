@@ -1617,3 +1617,152 @@ test('terminal demo stays isolated from the selected project and retires its own
   );
   assert.equal((await f.call('ps', real.id)).pid, real.pid);
 });
+
+test(
+  'deep compound tasks are iterative during discovery, validation and execution',
+  { timeout: 30000 },
+  async (t) => {
+    const f = await fixture(t),
+      s = mcp(t, f);
+    await s.init();
+    const file = path.join(f.root, '.vscode', 'tasks.json');
+    await fs.mkdir(path.dirname(file));
+    const tasks = Array.from({ length: 1600 }, (_, i) => ({
+      label: 'dep' + i,
+      dependsOn: 'dep' + (i + 1),
+    }));
+    tasks.push({
+      label: 'dep1600',
+      type: 'process',
+      command: process.execPath,
+      args: ['-e', "console.log('deep-ok')"],
+    });
+    await fs.writeFile(file, JSON.stringify({ tasks }));
+    const listed = await s.tool('list_tasks', { query: 'dep0' });
+    assert.equal(listed.tasks.length, 1);
+    assert.equal(listed.tasks[0].unavailable, undefined);
+    const end = await s.tool('check', { task: 'dep0', timeout: 12 });
+    assert.equal(end.exit_code, 0, JSON.stringify(end));
+    assert.match((await f.call('logs', end.id)).text, /deep-ok/);
+    tasks[1599].dependsOn = 'dep100';
+    await fs.writeFile(file, JSON.stringify({ tasks }));
+    assert.match((await s.tool('list_tasks', { query: 'dep0' })).tasks[0].unavailable, /cycle/);
+    await assert.rejects(s.tool('check', { task: 'dep0' }), /cycle/);
+    await s.request('ping', {});
+  },
+);
+
+test('compound tasks share a single dependency, drain parallel siblings and stop a failed sequence', async (t) => {
+  const f = await fixture(t);
+  await fs.mkdir(path.join(f.root, '.vscode'));
+  const step = (label, script, deps = []) => ({
+    label,
+    dependsOn: deps,
+    type: 'process',
+    command: process.execPath,
+    args: ['-e', script],
+  });
+  const tasks = [
+    step('shared', "require('fs').appendFileSync('calls','S')"),
+    step('first', "require('fs').appendFileSync('calls','A');process.exitCode=9", ['shared']),
+    step('second', "setTimeout(()=>require('fs').appendFileSync('calls','B'),250)", ['shared']),
+    step('skipped', "require('fs').appendFileSync('calls','C')"),
+    { label: 'parallel', dependsOn: ['first', 'second', 'shared'] },
+    { label: 'gate', dependsOn: ['parallel', 'skipped'], dependsOrder: 'sequence' },
+  ];
+  await fs.writeFile(path.join(f.root, '.vscode', 'tasks.json'), JSON.stringify({ tasks }));
+  const [run] = (await f.call('run-task', 'gate')).runs;
+  const done = await f.call('wait', run.id, '--timeout', '10');
+  assert.equal(done.exit_code, 9);
+  assert.match(await fs.readFile(path.join(f.root, 'calls'), 'utf8'), /^S(AB|BA)$/);
+});
+
+test('the documented npm command works through the CLI, MCP and task recipes', async (t) => {
+  const f = await fixture(t),
+    s = mcp(t, f);
+  await s.init();
+  await fs.mkdir(path.join(f.root, '.vscode'));
+  await fs.writeFile(
+    path.join(f.root, 'package.json'),
+    JSON.stringify({ scripts: { test: 'node -v' } }),
+  );
+  await fs.writeFile(
+    path.join(f.root, '.vscode', 'tasks.json'),
+    JSON.stringify({
+      tasks: [{ type: 'process', label: 'npm-direct', command: 'npm', args: ['test'] }],
+    }),
+  );
+  for (const check of [
+    await f.call('check', '--', 'npm', 'test'),
+    await s.tool('check', { argv: ['npm', 'test'] }),
+    await s.tool('check', { task: 'npm-direct' }),
+  ]) {
+    assert.equal(check.exit_code, 0, JSON.stringify(check));
+    assert.match((await f.call('logs', check.id)).text, /v\d+\.\d+/);
+  }
+});
+
+test('up with wait reports an early failure before readiness and skips its dependents', async (t) => {
+  const f = await fixture(t),
+    s = mcp(t, f);
+  await s.init();
+  const server = require('node:net').createServer().listen(0, '127.0.0.1');
+  await require('node:events').once(server, 'listening');
+  const port = server.address().port;
+  await new Promise((resolve) => server.close(resolve));
+  await fs.writeFile(
+    path.join(f.root, 'runfader.json'),
+    JSON.stringify({
+      services: {
+        api: {
+          argv: [process.execPath, '-e', "console.log('ERROR setup failed');process.exitCode=19"],
+          ready_tcp: port,
+          ports: [port],
+        },
+        app: { depends_on: ['api'], argv: idle },
+      },
+    }),
+  );
+  const result = await s.tool('up', { service: 'app', wait: 2 });
+  assert.equal(result.outcome, 'matched');
+  assert.equal(result.run.name, 'api');
+  assert.equal(result.run.exit_code, 19);
+  assert.match(result.run.error, /setup failed/);
+  assert.deepEqual(
+    (await f.call('ps')).map((r) => r.id),
+    [result.run.id],
+  );
+  assert.deepEqual(await s.tool('wait_group', { group: 'app', timeout: 0 }), result);
+  await f.call('down', 'app');
+});
+
+test('summary favors active runs and resolves the same unnamed check after a successful retry', async (t) => {
+  const f = await fixture(t),
+    s = mcp(t, f);
+  await s.init();
+  const live = await s.tool('run', { name: 'preview', argv: idle });
+  const args = {
+    argv: [process.execPath, '-e', "process.exitCode=require('fs').existsSync('fixed')?0:8"],
+  };
+  assert.equal((await s.tool('check', args)).exit_code, 8);
+  const page = await s.tool('summary', { limit: 1 });
+  assert.equal(page.runs[0].id, live.id);
+  assert.equal(page.failed, 1);
+  assert.equal(page.omitted, 1);
+  await fs.writeFile(path.join(f.root, 'fixed'), '');
+  assert.equal((await s.tool('check', args)).exit_code, 0);
+  assert.equal((await s.tool('summary', {})).failed, 0);
+  assert.equal((await f.call('ps')).length, 3);
+});
+
+test('bad log offsets fail a single read without hanging or dropping the MCP connection', async (t) => {
+  const f = await fixture(t),
+    s = mcp(t, f);
+  await s.init();
+  const r = await s.tool('check', { argv: [process.execPath, '-v'] });
+  const dir = path.join(await f.call('location'), r.id);
+  await fs.writeFile(path.join(dir, 'segment-18446744073709551615-0-0.log'), 'fragment');
+  await assert.rejects(s.tool('logs', { target: r.id }), /invalid archived log offset/);
+  await s.request('ping', {});
+  assert.equal((await s.tool('ps', { target: r.id })).status, 'exited');
+});
