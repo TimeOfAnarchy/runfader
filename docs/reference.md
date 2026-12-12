@@ -4,7 +4,9 @@
 
 ## VS Code sidebar
 
-Install the VSIX through **Extensions → Install from VSIX…** in VS Code. Open a trusted project folder and select **Runfader** in the Activity Bar. **Run a task…** lists workspace tasks, detected provider tasks, named services and a shell command entry. Pick a task to run it under the native supervisor. **Process map** opens the live graph. Select a node to see who launched it, follow its output, restart it or stop it. The sidebar keeps previous generations and their logs.
+On Windows x64, [install Runfader from the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) or run `code --install-extension timeofanarchy.runfader`. The [quick start](../README.md#try-it-in-vs-code) also covers manual installation from a VSIX.
+
+Open a trusted project folder and select **Runfader** in the Activity Bar. **Run a task…** lists workspace tasks, detected provider tasks, named services and a shell command entry. Pick a task to run it under the native supervisor. **Process map** opens the live graph. Select a node to see who launched it, follow its output, restart it or stop it. The sidebar keeps previous generations and their logs.
 
 **Current runs** shows live processes. **Run history** groups past runs by task, newest first. Expand a task to see when each run ended and open its own log. Failed runs show their exit code inline. For a stopped run, hover over the row to see its recorded exit code. The trash button beside **Run history** previews how many runs and logs can be deleted from that project.
 

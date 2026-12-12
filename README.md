@@ -1,20 +1,27 @@
 # Runfader
 
-Runfader is a local process manager for VS Code and coding agents. When an agent starts your dev server through Runfader, you can see who started it, why it's running, and what it's printing. Close the chat and you can still stop that same server from the VS Code sidebar.
+[Install in VS Code (Windows x64)](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) · [Download the CLI](https://github.com/TimeOfAnarchy/runfader/releases/latest) · [Connect an agent](#connect-a-coding-agent) · [Reference](docs/reference.md)
 
-The VS Code extension, Rust CLI, and Model Context Protocol (MCP) server share one task catalog per project. You can start a task in the editor and ask Codex or Claude Code to check why it failed. Both see the same run ID and output.
-
-[Download Runfader](https://github.com/TimeOfAnarchy/runfader/releases/latest) · [Connect an agent](#connect-a-coding-agent) · [Read the reference](docs/reference.md)
-
-![Runfader process map for a checkout project. The dev stack contains a web preview, an API, and a queue worker. The selected worker shows which agent session started it and why.](docs/process-map.png)
+Runfader is a local process manager for VS Code and coding agents. When Codex or Claude Code starts a dev server through Runfader, you can see which session started it, why it's running, and what it's printing. You can stop it from the sidebar or take it over to keep it running after the agent disconnects.
 
 ## Try it in VS Code
 
-1. Download the Windows x64 `.vsix` from the [latest release](https://github.com/TimeOfAnarchy/runfader/releases/latest).
-2. In VS Code, run **Extensions: Install from VSIX…** in the Command Palette and select the file.
-3. Open a trusted project folder. In the Runfader sidebar, select **Run a task…** and pick an existing workspace task. Select **Process map** to see it running, or open the run's log from the sidebar.
+On Windows x64, open **Extensions** (`Ctrl+Shift+X`), search for `Runfader`, and install **Runfader — Agent Task Console** by **TimeOfAnarchy**. You can also install it from a terminal.
 
-The extension includes the executable. You can try it in a project that already has `.vscode/tasks.json` without adding any Runfader configuration.
+```sh
+code --install-extension timeofanarchy.runfader
+```
+
+The extension includes the executable. Open a trusted project folder and select **Runfader** in the Activity Bar.
+
+1. Choose **Run a task…** and pick an existing task from `.vscode/tasks.json` or select **Enter a shell command…**.
+2. Select the run to read its log, or open **Process map** to see what's running.
+
+Want to keep the preview after the agent disconnects? [Watch how **Take over** works (18-second GIF)](docs/runfader-take-over.gif).
+
+![Runfader process map for a checkout project. The dev stack contains a web preview, an API, and a queue worker. The selected worker shows which agent session started it and why.](docs/process-map.png)
+
+For manual installation, download the Windows x64 `.vsix` from the [latest GitHub release](https://github.com/TimeOfAnarchy/runfader/releases/latest) and run **Extensions: Install from VSIX…** in the Command Palette.
 
 ## Try it from a shell
 
@@ -29,6 +36,8 @@ runfader stop preview
 ```
 
 ## Connect a coding agent
+
+The VS Code extension, Rust CLI, and Model Context Protocol (MCP) server share one task catalog per project. You can start a task in the editor and ask Codex or Claude Code to check why it failed. Both see the same run ID and output.
 
 In VS Code, run **Runfader: Copy MCP Configuration** to get the paths for the current workspace. For a client that accepts stdio MCP servers, launch the Runfader executable with `--project <workspace> mcp`.
 
