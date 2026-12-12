@@ -117,6 +117,24 @@ fn tools() -> Vec<Value> {
         &["service"],
     );
     add(
+        "explain",
+        "Explain the run owner, reason, pending restart, dependency impact, group claims and shutdown policy. Inspect only.",
+        json!({"target":string}),
+        &["target"],
+    );
+    add(
+        "doctor",
+        "Diagnose unreadable history, lost supervisors, broken groups, unavailable ports and slow drains without changing processes.",
+        json!({}),
+        &[],
+    );
+    add(
+        "health",
+        "Check one running generation with its configured loopback TCP or HTTP probe. ready is null for a process without a probe.",
+        json!({"target":string}),
+        &["target"],
+    );
+    add(
         "map",
         "Read the same workspace process map as VS Code. Returns nodes with current status and run IDs, plus directed dependency and labeled runtime edges. Group active/total counts distinct processes, including transitive dependencies.",
         json!({}),
@@ -130,8 +148,8 @@ fn tools() -> Vec<Value> {
     );
     add(
         "down",
-        "Stop only runs owned exclusively by this group. Foreign agent leases require override_lease and a reason.",
-        json!({"service":string,"override_lease":override_lease,"reason":reason}),
+        "Preview with plan:true. Pass the returned token as expect to stop only reviewed generations. Foreign leases require override_lease and a reason.",
+        json!({"service":string,"reason":reason,"override_lease":override_lease,"plan":{"type":"boolean"},"expect":string}),
         &["service"],
     );
     specs
@@ -185,6 +203,9 @@ fn brief(run: &Run) -> Value {
     }
     if let Some(warning) = &run.log_warning {
         row["log_warning"] = json!(warning);
+    }
+    if let Some(recovery) = &run.recovery {
+        row["recovery"] = json!(recovery);
     }
     row
 }
@@ -309,11 +330,17 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
             };
             let detail = flag("detail")?.unwrap_or(false);
             let present = |r: &Run| {
-                if detail {
+                let mut row = if detail {
                     project.run_details(r)
                 } else {
                     brief(r)
+                };
+                if r.status == "stopping"
+                    && let Ok(Some(request)) = project.pending_restart(r)
+                {
+                    row["pending_restart"] = json!(request);
                 }
+                row
             };
             if args.get("target").is_some() {
                 let run = project.resolve(param("target")?)?;
@@ -364,6 +391,9 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
             brief(&run)
         }
         "map" => services::graph::snapshot(project)?,
+        "explain" => services::inspect::explain(project, param("target")?, agent)?,
+        "doctor" => services::inspect::doctor(project)?,
+        "health" => crate::health::inspect(project, param("target")?)?,
         "plan" => json!(services::plan(project, param("service")?)?),
         "up" => {
             let (project, _) = launch_options(project, args, session)?;
@@ -374,12 +404,26 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
                     .collect::<Vec<_>>()
             )
         }
-        "down" => json!(
-            services::down(&control_options(project, args)?, param("service")?, agent)?
-                .iter()
-                .map(brief)
-                .collect::<Vec<_>>()
-        ),
+        "down" => {
+            let project = control_options(project, args)?;
+            let service = param("service")?;
+            let plan = args
+                .get("plan")
+                .map(|v| v.as_bool().context("plan must be a boolean"))
+                .transpose()?
+                .unwrap_or(false);
+            let expect = args.get("expect").map(|_| param("expect")).transpose()?;
+            ensure!(!plan || expect.is_none(), "choose either plan or expect");
+            if plan {
+                return services::inspect::preview(&project, service, agent);
+            }
+            json!(
+                services::down(&project, service, agent, expect)?
+                    .iter()
+                    .map(brief)
+                    .collect::<Vec<_>>()
+            )
+        }
         _ => bail!("unknown tool {name}"),
     })
 }
@@ -454,7 +498,7 @@ pub fn serve(mut project: Project) -> Result<()> {
                                 .filter(|v| VERSIONS.contains(v))
                                 .unwrap_or(VERSIONS[0]);
                             Ok(
-                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project processes so the developer can see them. Discover tasks with list_tasks and launch by exact name with run_task. Include a short reason when launching or restarting. Use wait_any with run IDs to watch several tasks for failure. Use ps to find an existing run and its ports. Use wait_for with the run ID for readiness (pattern and cursor:0 for startup, or port), or exit:true for completion. Use logs with grep or level:error for diagnostics and next_cursor for more output. Add ttl in seconds or stop_with_session to agent-only watchers. Respect pins and session owners. Override a foreign lease only for a required control action and explain why. Use restart for a new generation. Use map for the shared process graph, plan for launch order and up to start a group. Put launch dependencies in runfader.json and labeled runtime links in runfader.map.json."}),
+                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project processes so the developer can see them. Discover tasks with list_tasks and launch by exact name with run_task. Include a short reason when launching or restarting. Use wait_any with run IDs to watch several tasks for failure. Use ps to find an existing run and its ports. Use wait_for with the run ID for readiness (pattern and cursor:0 for startup, or port), or exit:true for completion. Use logs with grep or level:error for diagnostics and next_cursor for more output. Add ttl in seconds or stop_with_session to agent-only watchers. Respect pins and session owners. Override a foreign lease only for a required control action and explain why. Use health to check readiness, explain for owners and dependencies, and doctor for diagnostics. Preview down with plan:true and pass its token as expect. Use restart for a new generation. Use map for the shared process graph, plan for launch order and up to start a group. Put launch dependencies in runfader.json and labeled runtime links in runfader.map.json."}),
                             )
                         }
                         Some("ping") => Ok(json!({})),
@@ -478,6 +522,9 @@ pub fn serve(mut project: Project) -> Result<()> {
                                             | "run"
                                             | "run_task"
                                             | "list_tasks"
+                                            | "doctor"
+                                            | "explain"
+                                            | "health"
                                     );
                                     if workers.len() >= 32
                                         || (waiting

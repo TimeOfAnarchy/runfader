@@ -16,7 +16,19 @@ An agent session owns its running generations, including persistent runs after i
 
 The original run keeps its launch attribution. Its history tooltip and MCP `ps` with `detail:true` show accepted cross-session requests in `lease_history`, including the action, timestamp, caller and reason. A restarted generation belongs to the restarting session. Runfader 0.8 or later enforces leases in the client executing the control command.
 
-**Stop Agent Runs** in the process map or the sidebar toolbar requests shutdown for every unpinned agent run in the selected project, including agents' group members. Each supervisor follows the run's configured shutdown policy. Pinned runs and runs launched by a developer keep running. The CLI equivalent is `runfader stop-agent-runs`.
+**Stop Agent Runs** in the process map or the sidebar toolbar requests shutdown for every unpinned agent run in the selected project, including agents' group members. Each supervisor follows the run's configured shutdown policy. Pinned runs and runs launched by a developer keep running. The CLI equivalent is `runfader stop-agent-runs`. Choose **Stop Runs by Agent Session…** or add `--owner SESSION_ID` to target the exact public owner from `ps`. These controls also cancel pending agent restarts in scope. Review the selected session before stopping shared processes. Use a group shutdown plan when sharing services across groups.
+
+### Keeping a preview after a session
+
+Choose **Take Over Agent Run…** or use `runfader adopt RUN_ID` while the process is running. It keeps its ID, PID and log, becomes a pinned human run and is treated as independent by group teardown. The original owner, client, lifetime and takeover time are available under `adopted`. Unpinning later permits agent control without restoring the old expiry. Take over any prerequisites you also need. A normal pin alone still defers expiry until you unpin.
+
+Adoption and session cleanup are developer actions. Agents cannot adopt or remove pins. For an older temporary supervisor that cannot honor adoption, keep it pinned or relaunch it with the current binary. Use the same version across clients when relying on the new controls.
+
+### Diagnostics
+
+- **Explain Run…**, `runfader explain NAME_OR_ID` and MCP `explain` with `target` show the owner, reason, groups, configured dependencies, transitive consumers, runtime links and effective shutdown settings. The dependency list comes from the current manifest. Recorded groups refer to actual generations. Use a group name to include its shutdown plan.
+- **Diagnose Project**, `runfader doctor` and MCP `doctor` with no arguments return an inventory, record file sizes and issues such as missing members, invalid configuration, unavailable declared ports on idle services, bad task recipes, lost supervisors and slow shutdowns. Inspect `ok` and `issues` in JSON. The command performs no repair and sends no application requests. Byte totals cover regular files directly inside readable run directories.
+- `runfader ps --active-only` and MCP `ps` with `active_only: true` use a local ID cache. The map also caches latest service IDs. Both reread current status, invalidate on project changes and rebuild after 30 seconds or a cache error. Control and cleanup use authoritative records. A corrupt run is reported separately in `doctor`, map warnings and CLI diagnostics. The sidebar retains the last readable view of a failing folder and checks silent supervisors periodically.
 
 Shell and process tasks support workspace paths, environment overrides and ordinary text or choice inputs. Compound tasks run their dependencies in sequence or parallel and share one tracked run and log. Task recipes are retained locally for restart, including explicit environment values. Tasks that need an interactive terminal, custom execution or a background readiness matcher as a dependency require their original runner. Problem matchers and terminal presentation options belong to VS Code's native runner.
 
@@ -67,7 +79,7 @@ Developers can pin a run from its context menu or with `runfader pin NAME`. MCP 
 
 On MCP `run`, `run_task` or `up`, set `ttl` to a positive number of whole seconds or set `stop_with_session: true`. For example, `{"name":"preview","argv":["node","preview.js"],"ttl":600,"stop_with_session":true}` starts a preview for up to ten minutes and requests shutdown sooner if its MCP connection closes. Both conditions use the run's configured shutdown rule. A worker configured to drain can continue past the deadline while it finishes. The CLI also supports `runfader --agent run --ttl 600 -- node preview.js`.
 
-Session lifetime follows this specific stdio connection, including an unexpected server exit. Two connections using the same client name are independent. The launch response and `ps` show an effective `lifetime` field when a policy is active. Reusing an active run keeps its existing policy. A restart creates a persistent successor. A human pin or a claim by another group defers automatic shutdown. An expired run becomes eligible again when the pin or other claim is released.
+Session lifetime follows this specific stdio connection, including an unexpected server exit. Two connections using the same client name are independent. The launch response and `ps` show an effective `lifetime` field when a policy is active. Reusing an active run keeps its existing policy. A completed explicit restart creates a persistent successor. Closing the requesting MCP connection during the old generation's drain cancels the pending replacement. Developers can use **Cancel Pending Restart…** or `runfader cancel-restart RUN_ID` during that wait. Cancellation leaves the existing shutdown request in effect. A human pin or a claim by another group defers automatic shutdown. An expired run becomes eligible again when the pin or other claim is released.
 
 ## Groups and dependencies
 
@@ -88,6 +100,42 @@ An optional `runfader.json` defines named commands and groups. Choose **Runfader
 You can inspect or stop individual runs while a group waits for readiness. Before launching dependents, Runfader checks that the same prerequisites are still available. Reopening an active service from the task picker or MCP catalog checks its command, working directory and requested ports.
 
 `down dev` stops exclusively owned runs in reverse order. It keeps independently launched runs and services shared with another active group. An explicit restart transfers group ownership to the new generation. If startup fails partway, inspect the recorded runs and use `down` to stop the part that started.
+
+### Review a group shutdown
+
+`runfader down dev --plan` previews exact run IDs in shutdown order and the reason for each action. `stop` applies the normal policy, `recover` retires a lost run whose process is gone, `finished` releases an old membership, and `shared` or `independent` leaves a process running. A `blocked` step prevents the initial teardown. Human controls can stop pinned runs. An agent's preview respects its lease and pin restrictions.
+
+The map and the command palette show a confirmation dialog using this plan. In the CLI, run `runfader down dev --expect TOKEN` with the preview token. In MCP, call `down` with `{"service":"dev","plan":true}`, review `steps` and `can_apply`, then send `{"service":"dev","expect":"TOKEN"}`. Use the same lease options in both calls. The token checks for changes and grants no additional privileges.
+
+If the initial plan has changed, no stop requests are issued. If a previously shared service becomes exclusive during a long drain, the guarded operation stops before touching that additional generation. Already completed stops stay in effect. Preview the remaining group again. Plain `down` remains available for scripts and checks the last owner as each dependency is reached.
+
+### Readiness and automatic retries
+
+This example expects an API listening on IPv4 loopback port 3000 and serving an HTTP health check. The worker starts once the probe succeeds.
+
+```json
+{
+  "services": {
+    "api": {
+      "argv": ["node", "api.js"],
+      "ready_tcp": 3000,
+      "ready_http": { "path": "/health", "status": 200 },
+      "restart_on_failure": { "max_retries": 3, "delay_ms": 1000 }
+    },
+    "worker": { "argv": ["node", "worker.js"], "depends_on": ["api"] }
+  }
+}
+```
+
+`ready_http` requires `ready_tcp` and automatically reserves that port. On Windows and Linux Runfader checks for an exclusively owned listener, then sends a plain HTTP GET to the configured path on `127.0.0.1`. Use a read-only endpoint. Probes carry no credentials and never follow redirects. They check the first HTTP/1.x status line, up to 1 KiB with a 500 ms response budget. The default expected status is 200. A path must begin with a single slash. The ten-second startup budget also applies to crossfade candidates on their alternate port.
+
+**Check Service Health…**, `runfader health RUN_ID` and MCP `health` with `target` repeat the launch-time check on demand. The result separates process `status` from `ready`. Without a configured probe, `ready` is null. A failed check is an observation and does not trigger a restart. **Open in browser** rechecks the verified loopback HTTP origin. Reusing an existing generation keeps its launch-time settings. Stop and launch again after changing the probe or retry configuration.
+
+`restart_on_failure` applies only to explicitly configured persistent processes. Omit it for migrations and other one-shot commands. An empty object enables three retries with delays of 1, 2 and 4 seconds. Set `max_retries` from 1 through 10 and `delay_ms` from 100 through 60000. Each delay doubles up to one minute. The budget covers the whole run, including failures separated by a successful start.
+
+Only an unexpected unsuccessful child exit starts a retry. The supervisor retires the previous process tree before trying again and keeps the same run ID, log, session, group claims and port reservations. The PID changes. During the delay the status is `starting`, the PID is empty and `recovery.next_retry_ms` shows the next attempt. `recovery.retries` and `last_exit_code` describe previous attempts. Use a fresh byte cursor for log matches after a retry. A terminal failure is visible to `wait_any` once the budget is exhausted. An explicit restart starts a new generation with a fresh budget.
+
+Manual stop and a human pin suppress pending retries. Temporary runs with a TTL or a session lifetime skip retries. Crossfade services cannot enable this setting. Successful exits, initial spawn failures, uncertain tree cleanup and supervisor loss never trigger recovery. Automatic retries do not restart dependent services.
 
 ### Crossfade restart
 
@@ -166,6 +214,10 @@ After a supervisor crash, `stop`, `restart` and a new named launch check the rec
 Per-workspace records and raw stdout/stderr live under the user's local application data. `RUNFADER_STATE_DIR` overrides the parent folder. Logs retain the current segment and its predecessor. Each defaults to 4 MiB. Set `RUNFADER_LOG_SEGMENT_BYTES` before launch to choose a segment size from 4 KiB to 64 MiB. `runfader logs` preserves ANSI, `--plain` strips terminal commands, and MCP returns plain text. Cursors count raw bytes across rotation. When requested bytes have expired, the response supplies `truncated_before` and resumes at the oldest available byte. In VS Code choose **Open Color Log** on a run for a read-only color viewer.
 
 On launch, at most once per minute, Runfader keeps the newest 100 eligible completed runs per project, including older records without an environment snapshot. Set `RUNFADER_HISTORY_LIMIT` to change the count. For a cleanup preview, run `runfader prune --keep 100`. Add `--apply` to clean up. The editor deletes only IDs from its confirmed preview and checks eligibility again. Active, lost, pinned and group-owned records are protected. Named lookup uses a per-workspace index and can discover records from earlier versions.
+
+If a reader temporarily blocks rotation, Runfader defers retiring the old archive. If storage remains unavailable the supervisor continues draining the child's pipes and bounds disk usage. Output can be lost. The `log_warning` field includes the number of dropped bytes when diagnostics can be written. After writing resumes the log includes a gap marker. Cursors count stored bytes including that marker. Missing optional indexes do not stop the child. Keep external audit logs separately when lossless capture is required.
+
+An unresponsive state file does not override the shutdown deadline or skip the shutdown hook. A final receipt can preserve the outcome if the main file is still busy. A damaged history entry stays protected while healthy runs remain accessible. Bulk stop reports skipped records. Pruning a task's last retained run also retires its unreferenced recipe when all run records can be read. Old recipes that were already unreferenced are left untouched.
 
 ## Build from source
 

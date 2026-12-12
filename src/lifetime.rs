@@ -110,13 +110,14 @@ impl Lifetime {
 
     pub fn request_stop(&self, project: &Project, dir: &Path, run: &Run) -> Result<bool> {
         let pin = dir.join("pinned");
-        if pin.exists() {
+        if pin.try_exists()? || dir.join("adopted.json").try_exists()? {
             return Ok(false);
         }
         let Some(_guard) = project.try_exclusive()? else {
             return Ok(false);
         };
-        if pin.exists()
+        if pin.try_exists()?
+            || dir.join("adopted.json").try_exists()?
             || project.transitioning(run)?
             || crate::services::claimed_by_other_group(project, &run.id, self.group.as_deref())?
         {

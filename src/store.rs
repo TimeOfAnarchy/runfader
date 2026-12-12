@@ -25,6 +25,14 @@ pub enum Actor {
     Human,
     Agent,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Adoption {
+    at_ms: u64,
+    client: Option<String>,
+    owner: Option<String>,
+    lifetime: Option<crate::lifetime::LifetimeInfo>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,6 +42,10 @@ pub struct Run {
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub actor: Actor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted: Option<Adoption>,
+    #[serde(default)]
+    pub supports_adoption: bool,
     #[serde(default)]
     pub client: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,6 +54,10 @@ pub struct Run {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Ports::is_empty")]
     pub reserved_ports: Ports,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<crate::health::Probe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::recovery::Recovery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<crate::lifetime::LifetimeInfo>,
     pub created_ms: u64,
@@ -130,6 +146,8 @@ pub struct Project {
 
 #[derive(Default)]
 pub(crate) struct Start<'a> {
+    pub recovery: Option<crate::recovery::Policy>,
+    pub probe: Option<crate::health::Probe>,
     pub previous: Option<&'a Run>,
     pub policy: Option<Shutdown>,
     pub group: Option<(&'a str, &'a [String])>,
@@ -306,6 +324,14 @@ impl Project {
             run.log_warning = json_read(&dir.join("log-warning.json")).ok();
         }
         run.pinned = dir.join("pinned").try_exists()?;
+        let adoption = dir.join("adopted.json");
+        if run.actor == Actor::Agent && adoption.try_exists()? {
+            run.adopted = Some(json_read(&adoption)?);
+            run.actor = Actor::Human;
+            run.owner = None;
+            run.client = None;
+            run.lifetime = None;
+        }
         if run.active() && run.status != "stopping" {
             for marker in ["stop.json", "force.json"] {
                 if let Ok(meta) = fs::metadata(dir.join(marker)) {
@@ -389,6 +415,8 @@ impl Project {
         options: Start<'_>,
     ) -> Result<Run> {
         let Start {
+            recovery,
+            probe,
             previous,
             policy,
             group,
@@ -463,10 +491,16 @@ impl Project {
             argv,
             cwd: crate::lifecycle::display_path(&cwd),
             actor,
+            adopted: None,
+            supports_adoption: true,
             client: self.client.clone(),
             owner: self.owner.clone(),
             reason: self.reason.clone(),
             reserved_ports: ports.clone(),
+            probe,
+            recovery: recovery
+                .filter(|_| !use_lifetime)
+                .map(crate::recovery::Recovery::new),
             lifetime: if use_lifetime {
                 self.lifetime.info()
             } else {
@@ -542,6 +576,9 @@ impl Project {
         crate::windows_job::isolate_transport()?;
         // A supervisor must never start a replacement that its groups cannot
         // find. Publish the exact ID before spawning, under the project guard.
+        // The supervisor consumes this marker under live.lock before spawning.
+        // A dead launcher can therefore be distinguished from an unknown PID.
+        File::create_new(dir.join("preparing"))?;
         if let Some((group, order)) = group {
             crate::services::attach(self, group, order, &run, true)?;
         } else if run.name.is_some()
@@ -608,8 +645,27 @@ impl Project {
         run.ended_ms = Some(now());
         run.error = Some(error.to_owned());
         write_json(&dir.join("state.json"), &run)?;
-        let _ = self.publish_name(&run);
         Ok(())
+    }
+    // Called only during a mutation under project.lock. Take live.lock before
+    // recovering a receipt so a late supervisor cannot launch after recovery.
+    pub(crate) fn member_locked(&self, id: &str) -> Result<Run> {
+        let dir = self.dir(id)?;
+        if !dir.join("state.json").try_exists()? && dir.join("preparing").try_exists()? {
+            let guard = lock_file(&dir.join("live.lock"))?;
+            guard
+                .try_lock()
+                .context("startup in progress; retry shortly")?;
+            if !dir.join("state.json").try_exists()? && dir.join("preparing").try_exists()? {
+                let intent: Run = json_read(&dir.join("intent.json"))?;
+                ensure!(
+                    intent.id == id && intent.pid.is_none() && intent.status == "starting",
+                    "invalid launch intent"
+                );
+                self.failed_launch(&dir, intent, "Launcher exited before starting supervisor")?;
+            }
+        }
+        self.read_run(&dir)
     }
     pub fn supervise(&self, id: &str) -> Result<()> {
         let dir = self.dir(id)?;
@@ -618,6 +674,9 @@ impl Project {
         ensure!(!dir.join("state.json").exists(), "already supervised");
         let mut run: Run = json_read(&dir.join("intent.json"))?;
         let result = self.run_child(&dir, &mut run);
+        if let Some(recovery) = &mut run.recovery {
+            recovery.next_retry_ms = None;
+        }
         if let Err(error) = &result {
             run.status = "failed".into();
             run.error = Some(format!("{error:#}"));
@@ -678,52 +737,16 @@ impl Project {
         #[cfg(any(windows, target_os = "linux"))]
         crate::endpoints::record_scope(dir);
         let (reader, writer) = std::io::pipe()?;
-        let err = writer.try_clone()?;
-        let hook_output = writer.try_clone()?;
+        let mut hook_output = writer;
         let snapshot = crate::environment::saved(dir)?
             .map(|b| crate::environment::restore(&b))
             .transpose()?;
-        let resolved;
-        let argv = if run.argv.first().map(String::as_str) == Some(crate::task::MARKER) {
-            resolved =
-                crate::task::child_command(self, run.argv.get(1).context("missing task recipe")?)?;
-            &resolved
-        } else {
-            &run.argv
-        };
-        let executable = Path::new(&argv[0]);
-        let executable = if executable.is_relative() && executable.components().count() > 1 {
-            run.cwd.join(executable)
-        } else {
-            executable.to_owned()
-        };
-        let mut command = CommandWrap::with_new(executable, |cmd| {
-            cmd.args(&argv[1..])
-                .current_dir(&run.cwd)
-                .stdin(Stdio::null())
-                .stdout(writer)
-                .stderr(err);
-            if let Some(env) = &snapshot {
-                crate::environment::apply(cmd, env);
-            }
-            if let Some(slot) = &run.crossfade {
-                cmd.env("PORT", slot.port.to_string());
-            }
-        });
-        #[cfg(windows)]
-        {
-            command.wrap(process_wrap::std::JobObject);
+        if dir.join("preparing").try_exists()? {
+            fs::remove_file(dir.join("preparing"))?;
         }
-        #[cfg(unix)]
-        {
-            command.wrap(process_wrap::std::ProcessGroup::leader());
-        }
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("starting {}", run.argv[0]))?;
+        let mut child = self.spawn_child(run, snapshot.as_deref(), &hook_output)?;
         let started = Instant::now();
         run.pid = Some(child.id());
-        drop(command);
         let log_dir = dir.to_owned();
         let mut pump = Some(thread::spawn(move || {
             crate::logstore::pump(reader, &log_dir)
@@ -734,13 +757,18 @@ impl Project {
         let mut next_expiry_check = started;
         let mut reported_expiry_error = false;
         let mut next_route_check = started;
+        let mut pending_status = None;
         let monitor = (|| -> Result<()> {
             write_json(&dir.join("state.json"), run)?;
             loop {
+                if pending_status.is_some_and(|at| Instant::now() >= at) {
+                    pending_status = publish(&dir.join("state.json"), run, false)
+                        .err()
+                        .map(|_| Instant::now() + Duration::from_secs(1));
+                }
                 if run.crossfade.is_some() && Instant::now() >= next_route_check {
                     next_route_check = Instant::now() + Duration::from_millis(350);
                     if let Err(e) = crate::crossfade::tick(self, dir, run, started) {
-                        // Keep serving through transient storage errors.
                         if !reported_expiry_error {
                             eprintln!("Runfader handoff: {e:#}");
                         }
@@ -765,6 +793,39 @@ impl Project {
                 }
                 if let Some(status) = child.inner_mut().try_wait()? {
                     run.exit_code = status.code();
+                    if !status.success()
+                        && let Some(delay) = run.recovery.as_ref().and_then(|r| r.delay())
+                    {
+                        crate::recovery::clear_tree(
+                            child.as_mut(),
+                            #[cfg(windows)]
+                            job,
+                        )?;
+                        let Some(guard) = crate::recovery::wait(self, dir, run, delay)? else {
+                            break;
+                        };
+                        let recovery = run.recovery.as_mut().unwrap();
+                        recovery.retries += 1;
+                        recovery.next_retry_ms = None;
+                        let _ = writeln!(
+                            hook_output,
+                            "\n[Runfader] {status}. Retry {}/{}",
+                            recovery.retries, recovery.policy.max_retries
+                        );
+                        child = self.spawn_child(run, snapshot.as_deref(), &hook_output)?;
+                        run.pid = Some(child.id());
+                        run.process_start = crate::lifecycle::identity(child.id()).ok().flatten();
+                        run.status = "running".into();
+                        run.exit_code = None;
+                        drop(guard);
+                        if let Err(e) = publish(&dir.join("state.json"), run, false) {
+                            eprintln!("Runfader retry status: {e:#}");
+                            pending_status = Some(Instant::now() + Duration::from_millis(500));
+                        } else {
+                            pending_status = None;
+                        }
+                        continue;
+                    }
                     run.status = if status.success() { "exited" } else { "failed" }.into();
                     break;
                 }
@@ -788,7 +849,7 @@ impl Project {
         })();
         // A launcher that exits while leaving children behind ends its whole managed run.
         drop(hook_output);
-        if run.status != "stopped" {
+        if run.status != "stopped" && run.pid.is_some() {
             let _ = child.start_kill();
         }
         drop(child);
@@ -806,6 +867,90 @@ impl Project {
         monitor?;
         Ok(auto_stopped.then_some(lifetime))
     }
+
+    fn spawn_child(
+        &self,
+        run: &Run,
+        snapshot: Option<&[(std::ffi::OsString, std::ffi::OsString)]>,
+        output: &std::io::PipeWriter,
+    ) -> Result<Box<dyn process_wrap::std::ChildWrapper>> {
+        let writer = output.try_clone()?;
+        let err = output.try_clone()?;
+        let resolved;
+        let argv = if run.argv.first().map(String::as_str) == Some(crate::task::MARKER) {
+            resolved =
+                crate::task::child_command(self, run.argv.get(1).context("missing task recipe")?)?;
+            &resolved
+        } else {
+            &run.argv
+        };
+        let executable = Path::new(&argv[0]);
+        let executable = if executable.is_relative() && executable.components().count() > 1 {
+            run.cwd.join(executable)
+        } else {
+            executable.to_owned()
+        };
+        let mut command = CommandWrap::with_new(executable, |cmd| {
+            cmd.args(&argv[1..])
+                .current_dir(&run.cwd)
+                .stdin(Stdio::null())
+                .stdout(writer)
+                .stderr(err);
+            if let Some(env) = snapshot {
+                crate::environment::apply(cmd, env);
+            }
+            if let Some(slot) = &run.crossfade {
+                cmd.env("PORT", slot.port.to_string());
+            }
+        });
+        #[cfg(windows)]
+        {
+            command.wrap(process_wrap::std::JobObject);
+        }
+        #[cfg(unix)]
+        {
+            command.wrap(process_wrap::std::ProcessGroup::leader());
+        }
+        command
+            .spawn()
+            .with_context(|| format!("starting {}", run.argv[0]))
+    }
+    pub fn adopt(&self, target: &str) -> Result<Run> {
+        let _guard = self.exclusive()?;
+        let run = self.resolve(target)?;
+        ensure!(
+            run.actor == Actor::Agent && run.status == "running",
+            "choose a running agent process"
+        );
+        ensure!(
+            run.crossfade.is_none() || run.name.is_some(),
+            "unpublished crossfade candidate"
+        );
+        ensure!(
+            run.lifetime.is_none() || run.supports_adoption,
+            "this temporary supervisor predates adoption; keep it pinned"
+        );
+        self.check_available(&run)?;
+        let dir = self.dir(&run.id)?;
+        let pin = dir.join("pinned");
+        if !run.pinned {
+            File::create_new(&pin)?;
+        }
+        let adopted = Adoption {
+            at_ms: now(),
+            client: run.client,
+            owner: run.owner,
+            lifetime: run.lifetime,
+        };
+        if let Err(e) = write_json(&dir.join("adopted.json"), &adopted) {
+            if !run.pinned {
+                let _ = fs::remove_file(pin);
+            }
+            return Err(e);
+        }
+        self.read_run(&dir)
+    }
+
     pub fn pin(&self, target: &str, on: bool) -> Result<Run> {
         let _guard = self.exclusive()?;
         let mut run = self.resolve(target)?;
@@ -1019,6 +1164,8 @@ impl Project {
             actor,
             Start {
                 previous: Some(&old),
+                recovery: old.recovery.as_ref().map(|r| r.policy.clone()),
+                probe: old.probe.clone(),
                 policy,
                 group: None,
             },

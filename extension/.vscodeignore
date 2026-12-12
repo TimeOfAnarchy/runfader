@@ -8,6 +8,7 @@
 !catalog-provider.js
 !project-map.js
 !dashboard.js
+!diagnostics.js
 !media/
 !media/faders.svg
 !media/runfader.png
@@ -15,6 +16,7 @@
 !media/dashboard.js
 !media/dashboard.css
 !map.schema.json
+!services.schema.json
 !bin/
 !bin/runfader.exe
 !bin/runfader

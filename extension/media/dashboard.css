@@ -325,22 +325,79 @@ h2 {
 #actions button:hover {
   border-color: var(--sub);
 }
-#actions .force {
+#inspect .force {
   color: var(--red);
+}
+#secondary:not(:empty) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 14px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  margin-top: 12px;
+}
+#secondary button {
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  font-size: 12px;
+}
+#secondary .force {
+  margin-inline-start: auto;
+}
+#secondary button:hover {
+  text-decoration: underline;
+}
+#probe {
+  margin: 8px 0 12px;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+#probe::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  background: currentColor;
+  border-radius: 50%;
+  margin-inline-end: 7px;
+}
+#probe.ok, #actions .open {
+  color: var(--mint);
+}
+#probe.bad {
+  color: var(--amber);
+}
+#actions, #facts div, .detail-head > div {
+  min-width: 0;
+  max-width: 100%;
+}
+#label, #description, #warning {
+  overflow-wrap: anywhere;
 }
 #facts dd {
   overflow-wrap: anywhere;
 }
 #facts {
-  margin: 9px 0 2px;
-  column-gap: 18px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));
+  margin: 12px 0 2px;
+  gap: 12px 18px;
 }
 #facts div {
-  display: flex;
-  gap: 5px;
+  display: grid;
+  gap: 2px;
+  align-content: start;
+}
+#facts :is(.onStop, .reason, .error, .logWarning, .adopted) {
+  grid-column: span 2;
 }
 dt {
   color: var(--sub);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 dd {
   margin: 0;
@@ -369,8 +426,7 @@ dd {
     padding: 0 10px 16px;
   }
   .project-actions {
-    display: grid;
-    grid-template-columns: auto auto;
+    display: flex;
     gap: 6px;
   }
   .project-actions button {
@@ -382,6 +438,13 @@ dd {
   .viewport {
     max-height: 54vh;
   }
+}
+#inspect { container-type: inline-size; }
+@container (max-width: 276px) {
+  #facts :is(.onStop, .reason, .error, .logWarning, .adopted) {
+    grid-column: span 1;
+  }
+  #secondary .force { margin-inline-start: 0; }
 }
 @media (forced-colors: active) {
   .node[aria-pressed="true"] {

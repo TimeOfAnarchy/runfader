@@ -19,6 +19,7 @@
           ><span>/</span><span id="project"></span>
         </div>
         <div class="project-actions">
+          <button id="doctor" data-i="doctor"></button>
           <button id="stop-agent-runs" data-i="stopAgents"></button>
           <button id="pick" class="primary">
             <span aria-hidden="true">▷</span> <span data-i="pick"></span>
@@ -63,8 +64,10 @@
           <div id="actions"></div>
         </div>
         <p id="description"></p>
+        <div id="probe" role="status" hidden></div>
         <dl id="facts"></dl>
         <div id="relations"></div>
+        <div id="secondary"></div>
       </section>
     </main>
     <script nonce="@@NONCE@@" src="@@dashboard.js@@"></script>

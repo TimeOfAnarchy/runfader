@@ -2,7 +2,7 @@ const vscode = require("vscode");
 const fs = require("node:fs");
 const { randomBytes } = require("node:crypto");
 
-function dashboards(context, { cli, choose, stopAgentRuns, log, refresh, report }) {
+function dashboards(context, { cli, choose, stopAgentRuns, log, refresh, report, doctor, inspectRun, previewDown, openService }) {
   const open = new Map();
   async function update(entry) {
     const epoch = ++entry.epoch;
@@ -59,16 +59,24 @@ function dashboards(context, { cli, choose, stopAgentRuns, log, refresh, report 
       try {
         if (msg?.type === "ready") return await update(entry);
         if (msg?.type === "pick") return await choose(folder);
+        if (msg?.type === "doctor") return await doctor(folder);
         if (msg?.type === "stopAgentRuns") return await stopAgentRuns(folder);
         const n = entry.graph?.nodes.find((n) => n.id === msg?.id);
         if (!n || msg.type !== "action") return;
         if (msg.action === "start" && n.kind !== "run")
           await cli(folder, "up", n.id);
-        else if (msg.action === "down" && n.kind === "group" && n.claimed)
-          await cli(folder, "down", n.id);
+        else if (msg.action === "down" && n.kind !== "run" && n.claimed)
+          await previewDown(folder, n.id);
         else {
           const id = n.run?.id;
           if (!id || id !== msg.runId) return;
+          if (msg.action === "health") {
+            const result = await cli(folder, "health", id);
+            return await web.postMessage({ type: "health", id: n.id, runId: id, pid: n.run.pid, result });
+          }
+          if (msg.action === "open") return await openService(folder, id);
+          if (["explain", "adopt", "cancelRestart"].includes(msg.action))
+            return await inspectRun(folder, id, msg.action);
           if (msg.action === "logs") return await log({ folder, run: await cli(folder, "ps", id) });
           if (msg.action === "force" || msg.action === "stop")
             await cli(folder, "stop", id, "--no-wait", ...(msg.action === "force" ? ["--force"] : []));

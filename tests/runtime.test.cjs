@@ -1185,3 +1185,58 @@ test(
     );
   },
 );
+
+test('MCP exposes diagnostics and lease-aware previews; adopted runs outlive unpin, TTL and EOF', async (t) => {
+  const f = await fixture(t),
+    agent = mcp(t, f),
+    other = mcp(t, f);
+  await Promise.all([agent.init(), other.init()]);
+  await fs.writeFile(
+    path.join(f.root, 'runfader.json'),
+    JSON.stringify({ services: { api: { argv: idle }, dev: { depends_on: ['api'] } } }),
+  );
+  const [api] = await agent.tool('up', {
+    service: 'dev',
+    ttl: 1,
+    stop_with_session: true,
+    reason: 'demo',
+  });
+  assert.equal((await agent.tool('explain', { target: api.id })).run.reason, 'demo');
+  assert.equal((await agent.tool('doctor', {})).ok, true);
+  assert.equal((await agent.tool('health', { target: api.id })).ready, null);
+  const blocked = await other.tool('down', { service: 'dev', plan: true });
+  assert.equal(blocked.can_apply, false);
+  assert.match(blocked.steps[0].blocked, /belongs to session/);
+  const allowed = await agent.tool('down', { service: 'dev', plan: true });
+  assert.equal(allowed.steps[0].action, 'stop');
+  await f.call('adopt', api.id);
+  await assert.rejects(
+    agent.tool('down', { service: 'dev', expect: allowed.token }),
+    /plan changed/,
+  );
+  await f.call('unpin', api.id);
+  await agent.close();
+  await pause(1350);
+  const run = await f.call('ps', api.id);
+  assert.equal(run.status, 'running');
+  assert.equal(run.lifetime, undefined);
+  assert.equal(run.actor, 'human');
+  assert.equal(run.adopted.owner, api.owner);
+  assert.deepEqual(await f.call('stop-agent-runs', '--owner', api.owner), { requested: 0 });
+  assert.deepEqual(await other.tool('down', { service: 'dev' }), []);
+});
+
+test('MCP temporary runs never automatically retry a failed child', async (t) => {
+  const f = await fixture(t),
+    agent = mcp(t, f);
+  await agent.init();
+  const argv = [process.execPath, '-e', 'process.exit(20)'];
+  await fs.writeFile(
+    path.join(f.root, 'runfader.json'),
+    JSON.stringify({ services: { test: { argv, restart_on_failure: { delay_ms: 100 } } } }),
+  );
+  const [run] = await agent.tool('up', { service: 'test', ttl: 15 });
+  const done = await f.call('wait', run.id);
+  assert.equal(done.status, 'failed');
+  assert.equal(done.recovery, undefined);
+});

@@ -238,6 +238,10 @@ exports.run = async () => {
     const row = await eventually(() => find(task.id, 'active'));
     assert.ok(api.provider.getTreeItem(row).tooltip.includes(String(port)));
     assert.match(api.provider.getTreeItem(row).description, /running/);
+    const explained = await vscode.commands.executeCommand('runfader.explain', row);
+    assert.equal(explained.run.id, task.id);
+    assert.equal(explained.run.owner, 'cli-editor-original');
+    assert.ok((await vscode.commands.executeCommand('runfader.doctor')).records > 0);
     await vscode.commands.executeCommand('runfader.logs', row);
     const logged = (pid) =>
       vscode.workspace.textDocuments.some(
@@ -313,6 +317,9 @@ exports.run = async () => {
     try {
       const preview = await eventually(() => find(first.id, 'active'));
       assert.match(api.provider.getTreeItem(preview).contextValue, /-crossfade-/);
+      assert.match(api.provider.getTreeItem(preview).contextValue, /-probe-/);
+      assert.equal((await cli('health', first.id)).ready, true);
+      assert.equal((await cli('down', 'preview', '--plan')).steps[0].action, 'stop');
       await vscode.commands.executeCommand('runfader.crossfade', preview);
       const active = await cli('ps', 'preview');
       assert.notEqual(active.id, first.id);

@@ -1,4 +1,4 @@
-use crate::store::{Project, Run, check_name, write_json};
+use crate::store::{Inventory, Project, Run, check_name, write_json};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +17,7 @@ struct Pointer {
 #[derive(Serialize, Deserialize)]
 struct ActiveIndex {
     revision: u128,
+    services: Vec<String>,
     ids: Vec<String>,
 }
 
@@ -38,8 +39,27 @@ impl Project {
     // always use exact records under the project guard. An exit never creates
     // another live ID, so re-checking just the cached IDs observes late exits.
     pub fn active_runs(&self) -> Result<Vec<Run>> {
-        let file = self.storage.join("lookup/active.json");
+        let inventory = self.visible_runs(Vec::new())?;
+        inventory.report();
+        Ok(inventory.runs)
+    }
+
+    // The map also needs the latest completed generation for each service.
+    // All cached IDs are re-read; the index contains no authoritative status.
+    pub(crate) fn visible_runs(&self, services: Vec<String>) -> Result<Inventory> {
+        let file = self.storage.join(if services.is_empty() {
+            "lookup/active.json"
+        } else {
+            "lookup/map.json"
+        });
         let stamp = revision(&self.storage)?;
+        let visible = |runs: &mut Vec<Run>| {
+            let mut wanted: BTreeSet<_> = services.iter().map(String::as_str).collect();
+            runs.retain(|run| {
+                let latest = run.name.as_deref().is_some_and(|name| wanted.remove(name));
+                run.active() || latest
+            });
+        };
         if fs::metadata(&file)
             .and_then(|m| m.modified())
             .ok()
@@ -47,29 +67,34 @@ impl Project {
             .is_some_and(|age| age.as_secs() < 30)
             && let Ok(index) = crate::store::json_read::<ActiveIndex>(&file)
             && index.revision == stamp
-            && let Ok(rows) = index
+            && index.services == services
+            && let Ok(mut rows) = index
                 .ids
                 .iter()
                 .map(|id| self.read_run(&self.dir(id)?))
                 .collect::<Result<Vec<_>>>()
             && revision(&self.storage)? == stamp
         {
-            return Ok(rows.into_iter().filter(Run::active).collect());
+            visible(&mut rows);
+            return Ok(Inventory {
+                runs: rows,
+                issues: Vec::new(),
+            });
         }
         let guard = self.try_exclusive()?;
-        let inventory = self.inventory()?;
-        inventory.report();
-        let runs: Vec<_> = inventory.runs.into_iter().filter(Run::active).collect();
+        let mut inventory = self.inventory()?;
+        visible(&mut inventory.runs);
         if guard.is_some() && inventory.issues.is_empty() && revision(&self.storage)? == stamp {
             let index = ActiveIndex {
                 revision: stamp,
-                ids: runs.iter().map(|r| r.id.clone()).collect(),
+                services,
+                ids: inventory.runs.iter().map(|r| r.id.clone()).collect(),
             };
             if fs::create_dir_all(self.storage.join("lookup")).is_ok() {
                 let _ = crate::store::publish(&file, &index, false);
             }
         }
-        Ok(runs)
+        Ok(inventory)
     }
 
     pub(crate) fn named(&self, name: &str) -> Result<Option<Run>> {

@@ -7,13 +7,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
-    net::{SocketAddr, TcpStream},
     path::PathBuf,
     thread,
     time::{Duration, Instant},
 };
 
 pub mod graph;
+pub mod inspect;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,11 +31,30 @@ struct Service {
     #[serde(default)]
     cwd: PathBuf,
     ready_tcp: Option<u16>,
+    ready_http: Option<crate::health::Http>,
+    restart_on_failure: Option<crate::recovery::Policy>,
     crossfade_port: Option<std::num::NonZeroU16>,
     #[serde(default)]
     ports: Ports,
     shutdown: Option<Shutdown>,
 }
+impl Service {
+    fn probe(&self) -> Option<crate::health::Probe> {
+        self.ready_tcp.map(|port| crate::health::Probe {
+            port,
+            http: self.ready_http.clone(),
+        })
+    }
+
+    fn reservations(&self) -> Ports {
+        let mut ports = self.ports.clone();
+        if self.ready_http.is_some() {
+            ports.extend(self.ready_tcp.and_then(std::num::NonZeroU16::new));
+        }
+        ports
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Claim {
     id: String,
@@ -85,7 +104,7 @@ pub fn attach(
             continue;
         }
         if claim.service.is_none() || claim.service == run.name {
-            let old = project.resolve(&claim.id)?;
+            let old = project.member_locked(&claim.id)?;
             if old.name == run.name && !old.active() && old.status != "lost" {
                 continue;
             }
@@ -159,6 +178,9 @@ fn claims(project: &Project) -> Result<Claims> {
                     && let Some(route) = crate::crossfade::route(project, family)?
                 {
                     claim.id = route.current;
+                }
+                if claim.owned && project.dir(&claim.id)?.join("adopted.json").try_exists()? {
+                    claim.owned = false;
                 }
             }
             Ok(groups)
@@ -236,6 +258,27 @@ fn group_guard(project: &Project, name: &str, starting: bool) -> Result<fs::File
 }
 fn validate_service(name: &str, task: &Service) -> Result<()> {
     check_name(name)?;
+    if let Some(policy) = &task.restart_on_failure {
+        ensure!(
+            !task.argv.is_empty() && task.crossfade_port.is_none(),
+            "{name}: restart_on_failure requires a process without crossfade"
+        );
+        policy
+            .validate()
+            .with_context(|| format!("invalid retry policy for {name}"))?;
+    }
+    if let Some(http) = &task.ready_http {
+        ensure!(
+            cfg!(any(windows, target_os = "linux")),
+            "HTTP readiness requires port ownership checks"
+        );
+        ensure!(
+            task.ready_tcp.is_some(),
+            "{name}: ready_http requires ready_tcp"
+        );
+        http.validate()
+            .with_context(|| format!("invalid HTTP probe for {name}"))?;
+    }
     ensure!(
         task.ready_tcp != Some(0),
         "{name}: ready_tcp must be nonzero"
@@ -325,7 +368,7 @@ fn validate_ports<'a>(m: &Manifest, members: impl IntoIterator<Item = &'a str>) 
     let mut owners = BTreeMap::new();
     for key in members {
         let service = &m.services[key];
-        let mut ports = service.ports.clone();
+        let mut ports = service.reservations();
         if let Some(other) = service.crossfade_port {
             ports.insert(other);
             ports.extend(service.ready_tcp.and_then(std::num::NonZeroU16::new));
@@ -361,7 +404,10 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
         let mut pending = Ports::new();
         for key in &order {
             let service = &manifest.services[key];
-            if !service.ports.is_empty() || service.crossfade_port.is_some() {
+            if !service.ports.is_empty()
+                || service.crossfade_port.is_some()
+                || service.ready_http.is_some()
+            {
                 let existing = project.named(key)?.filter(Run::active);
                 let (_, ports) = slot_ports(key, service, existing.as_ref())?;
                 if let Some(run) = existing {
@@ -391,6 +437,8 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
             dir,
             actor,
             crate::store::Start {
+                recovery: service.restart_on_failure.clone(),
+                probe: service.probe(),
                 previous: None,
                 policy: Some(service.shutdown.clone().unwrap_or_default()),
                 group: Some((name, &order)),
@@ -401,50 +449,34 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
         if !created && !leaf_task {
             attach(project, name, &order, &run, false)?;
         }
-        if let Some(port) = run
-            .crossfade
-            .as_ref()
-            .map(|s| s.port.get())
-            .or(service.ready_tcp)
-        {
-            let address = SocketAddr::from(([127, 0, 0, 1], port));
-            let verify_owner = cfg!(any(windows, target_os = "linux"))
-                && run.reserved_ports.iter().any(|p| p.get() == port);
+        if let Some(probe) = service.probe() {
             drop(guard);
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !tcp_ready(project, &run, address, verify_owner) {
+            while let Err(e) = probe.ready(project, &run) {
+                run = project.resolve(&run.id)?;
                 ensure!(
-                    project.resolve(&run.id)?.status == "running",
+                    run.active() && run.status != "stopping",
                     "{} exited before readiness",
                     run.id
                 );
                 ensure!(
                     Instant::now() < deadline,
-                    "{} did not open port {port}; inspect logs or use down {name}",
-                    run.id
+                    "{} did not open port {} or pass readiness: {e:#}. Inspect logs or use down {name}",
+                    run.id,
+                    probe.port(&run)
                 );
                 thread::sleep(Duration::from_millis(100));
             }
             // Earlier services can close a socket without exiting while we wait.
             for prior in &result {
                 let id = prior.name.as_deref().context("missing service name")?;
-                if let Some(port) = prior
-                    .crossfade
-                    .as_ref()
-                    .map(|s| s.port.get())
-                    .or(manifest.services[id].ready_tcp)
-                {
-                    let verify = cfg!(any(windows, target_os = "linux"))
-                        && prior.reserved_ports.iter().any(|p| p.get() == port);
-                    ensure!(
-                        tcp_ready(
-                            project,
-                            prior,
-                            SocketAddr::from(([127, 0, 0, 1], port)),
-                            verify
-                        ),
-                        "{id} lost readiness on TCP port {port} while starting {name}"
-                    );
+                if let Some(probe) = manifest.services[id].probe() {
+                    probe.ready(project, prior).with_context(|| {
+                        format!(
+                            "{id} lost readiness on TCP port {} while starting {name}",
+                            probe.port(prior)
+                        )
+                    })?;
                 }
             }
             guard = project.exclusive()?;
@@ -455,7 +487,9 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
                 let completed_task = current.status == "exited"
                     && manifest.services[service_name].ready_tcp.is_none();
                 ensure!(
-                    current.id == member.id && (current.status == "running" || completed_task),
+                    current.id == member.id
+                        && current.pid == member.pid
+                        && (current.status == "running" || completed_task),
                     "{service_name} stopped or changed during readiness"
                 );
                 project.check_available(&current)?;
@@ -479,7 +513,7 @@ fn slot_ports(
     existing: Option<&Run>,
 ) -> Result<(Option<crate::crossfade::Instance>, Ports)> {
     let Some(other) = service.crossfade_port else {
-        return Ok((None, service.ports.clone()));
+        return Ok((None, service.reservations()));
     };
     let primary = service
         .ready_tcp
@@ -508,35 +542,42 @@ fn slot_ports(
     Ok((Some(slot), ports))
 }
 
-pub(crate) fn tcp_ready(
-    project: &Project,
-    run: &Run,
-    address: SocketAddr,
-    verify_owner: bool,
-) -> bool {
-    // Avoid probing an unrelated server. Finding the same port on another
-    // address (e.g. ::1) is insufficient when a foreign listener is present.
-    (!verify_owner || crate::endpoints::owns_port(project, run, address.port(), true))
-        && TcpStream::connect_timeout(&address, Duration::from_millis(150)).is_ok()
-}
 fn shared(groups: &Claims, name: &str, id: &str) -> bool {
     groups
         .iter()
         .any(|(other, cs)| other != name && cs.iter().any(|c| c.id == id))
 }
 
-pub fn down(project: &Project, name: &str, actor: Actor) -> Result<Vec<Run>> {
+pub fn down(
+    project: &Project,
+    name: &str,
+    actor: Actor,
+    expected: Option<&str>,
+) -> Result<Vec<Run>> {
     use crate::lease::Control;
     let mut guard = project.exclusive()?;
     let _group_guard = group_guard(project, name, false)?;
     let mut groups = claims(project)?;
+    let mut previewed = BTreeSet::new();
+    if let Some(expected) = expected {
+        let plan = inspect::plan(project, name, actor, &groups)?;
+        ensure!(
+            plan["token"] == expected,
+            "shutdown plan changed; preview {name} again"
+        );
+        for step in plan["steps"].as_array().into_iter().flatten() {
+            if matches!(step["action"].as_str(), Some("stop" | "recover")) {
+                previewed.insert(step["id"].as_str().context("missing step ID")?.to_owned());
+            }
+        }
+    }
     let group = groups
         .get(name)
         .with_context(|| format!("no recorded up for {name}"))?;
     let mut reserved = BTreeMap::new();
     // Preflight all exclusive members before sending the first request.
     for claim in group.iter().rev() {
-        let run = project.resolve(&claim.id)?;
+        let run = project.member_locked(&claim.id)?;
         if claim.owned && !shared(&groups, name, &claim.id) {
             let transition = project.transition_guard(&run)?;
             if run.active() || run.status == "lost" {
@@ -552,6 +593,10 @@ pub fn down(project: &Project, name: &str, actor: Actor) -> Result<Vec<Run>> {
         if claim.owned && !shared(&groups, name, &claim.id) {
             let run = project.resolve(&claim.id)?;
             if run.active() || run.status == "lost" {
+                ensure!(
+                    expected.is_none() || previewed.contains(&claim.id),
+                    "shutdown plan changed while draining; preview remaining members of {name} again"
+                );
                 if !reserved.contains_key(&claim.id) {
                     reserved.insert(claim.id.clone(), project.transition_guard(&run)?);
                 }

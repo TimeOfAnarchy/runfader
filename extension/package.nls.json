@@ -1,3 +1,9 @@
 {
-  "runfader.clearHistory": "Clear Run History…"
+  "runfader.clearHistory": "Clear Run History…",
+  "runfader.explain": "Explain Run…",
+  "runfader.doctor": "Diagnose Project",
+  "runfader.adopt": "Take Over Agent Run…",
+  "runfader.health": "Check Service Health…",
+  "runfader.stopSession": "Stop Runs by Agent Session…",
+  "runfader.cancelRestart": "Cancel Pending Restart…"
 }

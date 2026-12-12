@@ -69,6 +69,20 @@ struct Scope {
     start: u64,
 }
 
+#[cfg(target_os = "linux")]
+pub fn session_id(run: &Run) -> anyhow::Result<u32> {
+    use anyhow::Context;
+    let path = run
+        .log_path
+        .parent()
+        .context("missing recovery scope")?
+        .join(SCOPE_FILE);
+    let scope: Scope =
+        crate::store::json_read(&path).context("cannot verify Linux recovery session")?;
+    anyhow::ensure!(scope.pid > 1, "invalid recovery session");
+    Ok(scope.pid)
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 impl Scope {
     fn read(project: &Project, run: &Run) -> Option<Self> {

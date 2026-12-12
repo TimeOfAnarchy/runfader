@@ -85,6 +85,17 @@ pub fn group_exists(id: i32) -> Result<bool> {
     }
 }
 pub fn confirm_gone(run: &crate::store::Run) -> Result<()> {
+    // A retry can have spawned when the supervisor dies before publishing its
+    // new child PID. The private Linux session outlives its leader, so check
+    // it even if the cached PID is missing, stale or already recycled.
+    #[cfg(target_os = "linux")]
+    if run.recovery.is_some() {
+        let session = crate::endpoints::session_id(run)?;
+        ensure!(
+            !live_member(session, true)?,
+            "supervisor lost; recovery session {session} still has a live process"
+        );
+    }
     if let Some(pid) = run.pid {
         let current = identity(pid)?;
         if current.is_some() && run.process_start.is_some() && current != run.process_start {
@@ -110,28 +121,40 @@ pub fn group_alive(pid: u32) -> Result<bool> {
     }
     #[cfg(target_os = "linux")]
     {
-        // Orphaned zombies cannot run code or hold application resources.
-        for entry in std::fs::read_dir("/proc")? {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
-                continue;
-            }
-            let stat = match std::fs::read_to_string(entry.path().join("stat")) {
-                Ok(s) => s,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
-            if let Some((_, s)) = stat.rsplit_once(')') {
-                let mut fields = s.split_whitespace();
-                let state = fields.next();
-                let group = fields.nth(1).and_then(|s| s.parse::<u32>().ok());
-                if group == Some(pid) && !matches!(state, Some("Z" | "X")) {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+        live_member(pid, false)
     }
     #[cfg(not(target_os = "linux"))]
     Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn live_member(id: u32, session: bool) -> Result<bool> {
+    // Orphaned zombies cannot run code or hold application resources.
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
+            continue;
+        }
+        let stat = match std::fs::read(entry.path().join("stat")) {
+            Ok(s) => s,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(end) = stat.iter().rposition(|b| *b == b')') {
+            let mut fields = std::str::from_utf8(&stat[end + 1..])?.split_whitespace();
+            let state = fields.next();
+            let group = fields
+                .nth(if session { 2 } else { 1 })
+                .and_then(|s| s.parse::<u32>().ok());
+            if group == Some(id) && !matches!(state, Some("Z" | "X" | "x")) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }

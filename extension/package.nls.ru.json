@@ -1,3 +1,9 @@
 {
-  "runfader.clearHistory": "Очистить историю запусков…"
+  "runfader.clearHistory": "Очистить историю запусков…",
+  "runfader.explain": "Показать владельца и зависимости…",
+  "runfader.doctor": "Диагностика проекта",
+  "runfader.adopt": "Забрать процесс агента…",
+  "runfader.health": "Проверить готовность сервиса…",
+  "runfader.stopSession": "Остановить процессы сессии агента…",
+  "runfader.cancelRestart": "Отменить ожидающий перезапуск…"
 }

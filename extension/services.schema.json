@@ -1,0 +1,92 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Runfader services",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "services": {
+      "type": "object",
+      "description": "Named local commands and groups shared by VS Code, the CLI and MCP.",
+      "propertyNames": { "pattern": "^(?!r-)[A-Za-z0-9._-]{1,80}$" },
+      "additionalProperties": { "$ref": "#/definitions/service" }
+    }
+  },
+  "definitions": {
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "command": {
+      "type": "array",
+      "minItems": 1,
+      "items": [{ "type": "string", "minLength": 1 }],
+      "additionalItems": { "type": "string" },
+      "description": "Executable followed by literal arguments. Use an explicit shell for shell syntax."
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [
+        { "required": ["argv"] },
+        { "required": ["depends_on"], "properties": { "depends_on": { "minItems": 1 } } }
+      ],
+      "dependencies": {
+        "ready_tcp": ["argv"],
+        "ready_http": ["ready_tcp"],
+        "crossfade_port": ["ready_tcp"],
+        "shutdown": ["argv"],
+        "restart_on_failure": ["argv"]
+      },
+      "not": { "required": ["restart_on_failure", "crossfade_port"] },
+      "properties": {
+        "argv": { "$ref": "#/definitions/command" },
+        "depends_on": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Start these services first. Omit argv to create a group."
+        },
+        "cwd": { "type": "string", "description": "Working directory relative to the project root." },
+        "ports": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/port" },
+          "description": "Reserve these TCP ports until shutdown completes."
+        },
+        "ready_tcp": {
+          "type": "integer", "minimum": 1, "maximum": 65535,
+          "description": "Wait for a connection on 127.0.0.1. Reserve this port for ownership checks."
+        },
+        "ready_http": {
+          "type": "object",
+          "description": "Require an HTTP response on ready_tcp. Runfader reserves the port automatically.",
+          "required": ["path"],
+          "additionalProperties": false,
+          "properties": {
+            "path": { "type": "string", "maxLength": 1024, "pattern": "^/(?!/)(?!.*[#\\\\])[!-~]*$", "default": "/health" },
+            "status": { "type": "integer", "minimum": 200, "maximum": 599, "default": 200 }
+          }
+        },
+        "crossfade_port": {
+          "type": "integer", "minimum": 1, "maximum": 65535,
+          "description": "Alternate PORT for a service that can run two copies simultaneously."
+        },
+        "shutdown": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "argv": { "$ref": "#/definitions/command" },
+            "force_after_ms": {
+              "description": "Delay before terminating the entire tree. Set never to allow an unlimited drain.",
+              "oneOf": [ { "type": "integer", "minimum": 0 }, { "const": "never" } ]
+            }
+          }
+        },
+        "restart_on_failure": {
+          "type": "object",
+          "description": "Opt in to bounded retries within this persistent run. Omit for one-shot tasks.",
+          "additionalProperties": false,
+          "properties": {
+            "max_retries": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3 },
+            "delay_ms": { "type": "integer", "minimum": 100, "maximum": 60000, "default": 1000, "description": "Initial delay. Doubles after each failure up to 60 seconds." }
+          }
+        }
+      }
+    }
+  }
+}

@@ -40,7 +40,12 @@ fn history(dir: &Path) -> Result<Vec<Override>> {
 impl Project {
     pub fn run_details(&self, run: &Run) -> Value {
         let mut row = json!(run);
-        if run.owner.is_some() {
+        if run.status == "stopping"
+            && let Ok(Some(request)) = self.pending_restart(run)
+        {
+            row["pending_restart"] = json!(request);
+        }
+        if run.owner.is_some() || run.adopted.is_some() {
             match self.dir(&run.id).and_then(|dir| history(&dir)) {
                 Ok(events) if !events.is_empty() => row["lease_history"] = json!(events),
                 Err(e) => row["lease_history_error"] = json!(e.to_string()),

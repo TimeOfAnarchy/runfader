@@ -5,6 +5,23 @@ const ru = document.documentElement.lang === "ru";
 const words = {
   pick: ["Run a task…", "Запустить задачу…"],
   stopAgents: ["Stop agent runs", "Остановить задачи агентов"],
+  doctor: ["Diagnose", "Диагностика"],
+  health: ["Check health", "Проверить"],
+  open: ["Open in browser", "Открыть в браузере"],
+  explain: ["Explain run", "Владелец и связи"],
+  adopt: ["Take over", "Забрать себе"],
+  cancelRestart: ["Cancel restart", "Отменить перезапуск"],
+  retry: ["Retry scheduled", "Ожидает повтора"],
+  attempts: ["Retries", "Повторы"],
+  ready: ["Ready", "Готов"],
+  unready: ["Not ready", "Не готов"],
+  reserved: ["Reserved TCP", "Заявлены порты"],
+  needs: ["Needs", "Зависит от"],
+  usedBy: ["Used by", "Нужен для"],
+  sessionLife: ["Until disconnect", "До закрытия сессии"],
+  expires: ["Lifetime", "Срок работы"],
+  adopted: ["Taken over from", "Передан от"],
+  logWarning: ["Log warning", "Проблема журнала"],
   map: ["Process map", "Карта процессов"],
   launch: ["Launch dependency", "Зависимость запуска"],
   runtime: ["Runtime links", "Рабочие связи"],
@@ -32,7 +49,7 @@ const words = {
   exited: ["Exited", "Завершено"],
   lost: ["Lost", "Связь потеряна"],
   start: ["Start", "Запустить"],
-  down: ["Stop group", "Остановить группу"],
+  down: ["Review shutdown…", "План остановки…"],
   stop: ["Stop", "Остановить"],
   force: ["Force stop", "Завершить принудительно"],
   restart: ["Restart", "Перезапустить"],
@@ -66,6 +83,7 @@ function el(tag, cls, text) {
 }
 const saved = host.getState() || {};
 const pending = new Set();
+const probes = new Map();
 const actionKey = (id, action) => JSON.stringify([id, action]);
 let graph = { nodes: [], edges: [] },
   selected = saved.selected,
@@ -75,6 +93,7 @@ function save() {
   host.setState({ selected, runtime: by("runtime").checked });
 }
 by("pick").onclick = () => host.postMessage({ type: "pick" });
+by("doctor").onclick = () => host.postMessage({ type: "doctor" });
 by("stop-agent-runs").onclick = () => host.postMessage({ type: "stopAgentRuns" });
 by("runtime").onchange = () => {
   save();
@@ -255,7 +274,7 @@ function draw() {
       el("i", "dot"),
       node.kind === "group"
         ? node.active + " / " + node.total + " · " + tr(node.status)
-        : tr(node.status),
+        : tr(node.run?.recovery?.next_retry_ms ? "retry" : node.status),
     );
     copy.append(el("strong", "", node.label), status);
     button.append(badge, copy);
@@ -274,18 +293,54 @@ function inspect() {
   by("description").textContent = n.description || "";
   const facts = by("facts");
   facts.replaceChildren();
-  function fact(k, v) {
+  const result = probes.get(n.run?.id);
+  const probe = by("probe");
+  probe.hidden = !n.run?.probe || n.status !== "running";
+  if (!probe.hidden) {
+    const config = n.run.probe;
+    const port = n.run.crossfade?.port || config.port;
+    probe.className = result ? (result.ready ? "ok" : "bad") : "";
+    probe.textContent = [
+      result && tr(result.ready ? "ready" : "unready"),
+      config.http ? "HTTP" : "TCP",
+      "127.0.0.1:" + port + (config.http?.path || ""),
+      result?.http_status,
+      result && result.elapsed_ms + (ru ? " мс" : " ms"),
+      result && new Date(result.checked_ms).toLocaleTimeString(ru ? "ru" : "en"),
+      result?.error,
+    ].filter(Boolean).join(" · ");
+  }
+  function fact(k, v, tooltip) {
     if (v == null) return;
-    const box = el("div");
+    const box = el("div", k);
+    if (tooltip) box.title = tooltip;
     box.append(el("dt", "", tr(k)), el("dd", "", v));
     facts.append(box);
   }
   fact("task", n.task);
   fact("PID", n.run?.pid);
-  if (n.run?.crossfade) fact("TCP", n.run.crossfade.port);
+  if (n.run?.reserved_ports?.length) fact("reserved", n.run.reserved_ports.join(", "));
+  if (n.run?.groups?.length) fact("groups", n.run.groups.join(", "));
+  const launches = graph.edges.filter(e => e.type === "dependency");
+  const needs = launches.filter(e => e.from === n.id).map(e => e.to);
+  const usedBy = launches.filter(e => e.to === n.id).map(e => e.from);
+  if (needs.length) fact("needs", needs.join(", "));
+  if (usedBy.length) fact("usedBy", usedBy.join(", "));
   if (n.run?.owner) fact("owner", tr(n.run.owner));
-  fact("session", n.run?.session);
+  const sessionId = n.run?.session;
+  fact("session", sessionId?.startsWith("mcp-") ? sessionId.slice(0, 12) + "…" : sessionId, sessionId);
   fact("reason", n.run?.reason);
+  if (n.run?.adopted) fact("adopted", n.run.adopted.owner || n.run.adopted.client || tr("agent"));
+  if (n.run?.lifetime) {
+    const { ttl, stop_with_session: session } = n.run.lifetime;
+    fact("expires", [ttl && ttl + (ru ? " с" : " s"), session && tr("sessionLife")].filter(Boolean).join(" · "));
+  }
+  if (n.run?.recovery) {
+    const r = n.run.recovery;
+    fact("attempts", r.retries + " / " + r.max_retries);
+    if (r.next_retry_ms) fact("retry", new Date(r.next_retry_ms).toLocaleTimeString());
+  }
+  if (n.run?.log_warning) fact("logWarning", n.run.log_warning.message);
   fact("exit", n.run?.exit);
   fact("error", n.run?.error);
   if (n.run?.shutdown && ["running", "starting", "stopping"].includes(n.status)) {
@@ -306,6 +361,8 @@ function inspect() {
   if (n.run?.pinned) fact("pin", "✓");
   const actions = by("actions");
   actions.replaceChildren();
+  const secondary = by("secondary");
+  secondary.replaceChildren();
   const commands =
     n.kind === "group"
       ? [
@@ -315,6 +372,13 @@ function inspect() {
       : n.run
         ? [
             "logs",
+            "explain",
+            ...(n.run.probe && n.status === "running" ? ["health"] : []),
+            ...(result?.url && result.ready && n.status === "running" ? ["open"] : []),
+            ...(n.run.actor === "agent" && n.status === "running" &&
+              (n.kind !== "run" || !n.run.crossfade) ? ["adopt"] : []),
+            ...(n.run.pending_restart ? ["cancelRestart"] : []),
+            ...(n.claimed && needs.length ? ["down"] : []),
             ...(["starting", "running"].includes(n.status)
               ? [...(n.kind === "run" && n.run.crossfade ? [] : ["restart"]),
                  ...(n.kind === "service" && n.status === "running" && n.run.crossfade ? ["crossfade"] : []),
@@ -334,7 +398,8 @@ function inspect() {
       inspect();
       host.postMessage({ type: "action", action, id: n.id, runId: n.run?.id });
     };
-    actions.append(btn);
+    const extra = ["explain", "adopt"].includes(action) || (action === "force" && n.status !== "stopping");
+    (extra ? secondary : actions).append(btn);
   }
   const links = by("relations");
   links.replaceChildren();
@@ -359,6 +424,14 @@ function updateElapsed() {
 }
 window.setInterval(updateElapsed, 1000);
 window.addEventListener("message", ({ data: m }) => {
+  if (m.type === "health") {
+    const node = graph.nodes.find(n => n.id === m.id);
+    if (node?.run?.id === m.runId && node.run.pid === m.pid && node.status === "running") {
+      probes.set(m.runId, m.result);
+      if (selected === m.id) inspect();
+    }
+    return;
+  }
   if (m.type === "settled") {
     pending.delete(actionKey(m.id, m.action));
     inspect();
@@ -375,11 +448,17 @@ window.addEventListener("message", ({ data: m }) => {
     return;
   }
   if (m.type !== "state") return;
-  by("warning").hidden = true;
+  by("warning").hidden = !m.graph.warnings?.length;
+  by("warning").textContent = (m.graph.warnings || []).map(w => w.id + " · " + w.error).join(" · ");
   by("project").textContent = m.project;
   const stamp = JSON.stringify(m.graph);
   if (stamp === fingerprint) return;
   fingerprint = stamp;
+  for (const id of probes.keys()) {
+    const next = m.graph.nodes.find(n => n.run?.id === id);
+    if (next?.status !== "running" || graph.nodes.find(n => n.run?.id === id)?.run?.pid !== next.run.pid)
+      probes.delete(id);
+  }
   graph = m.graph;
   if (!graph.nodes.some((n) => n.id === selected))
     selected = (

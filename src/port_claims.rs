@@ -8,6 +8,20 @@ use std::{
 
 pub type Ports = BTreeSet<NonZeroU16>;
 
+pub fn inspect(project: &Project, ports: &Ports) -> Result<()> {
+    let dir = project
+        .storage
+        .parent()
+        .context("missing state root")?
+        .join("tcp-ports");
+    for port in ports {
+        if crate::store::lock_held(&dir.join(format!("{port}.lock")))? {
+            bail!("TCP port {port} is reserved");
+        }
+    }
+    crate::endpoints::check_free(ports)
+}
+
 pub fn check_reuse(run: &Run, requested: &Ports) -> Result<()> {
     if let Some(port) = requested.difference(&run.reserved_ports).next() {
         bail!(

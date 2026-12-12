@@ -7,6 +7,10 @@ Use the Runfader MCP server for the intended workspace when connected. For a nam
 
 Read the workspace process map with MCP `map` or `runfader graph --json`. Use dependency edges to inspect a group and each node's `run.id` for its current generation.
 
+Use `explain` with a target to understand ownership, dependencies and pending restarts. Call `health` for the configured TCP or HTTP check. A null readiness value means that the process has no probe. Use `doctor` for broken records, unavailable ports or lost supervisors. CLI equivalents include `runfader --agent --json explain NAME`, `runfader --json health RUN_ID` and `runfader --json doctor`.
+
+Before group teardown, call `down` with `plan: true`, review the actions and pass the returned token as `expect` on the actual call. For CLI use `runfader --agent --json down GROUP --plan` and `runfader --agent down GROUP --expect TOKEN`. Use the same session and lease options. If the plan changed, review the remaining members again.
+
 For a requested crossfade, check the service's `crossfade` field, call MCP `crossfade` with its run ID and read the successor's `crossfade.port`. It returns once the new listener is ready and the predecessor has been asked to drain.
 
 Find a project task with `list_tasks` and a short `query`. Use its exact name in `run_task` and supply any declared `inputs` or required `file`. Use the returned run IDs for logs and waits. The CLI fallback is `runfader --agent --json list-tasks --query TEXT` followed by `runfader --agent --json run-task NAME`.

@@ -1,7 +1,9 @@
 mod catalog;
 mod crossfade;
+mod display;
 mod endpoints;
 mod environment;
+mod health;
 mod lease;
 mod lifecycle;
 mod lifetime;
@@ -10,6 +12,7 @@ mod logtools;
 mod maintenance;
 mod mcp;
 mod port_claims;
+mod recovery;
 mod services;
 mod shutdown;
 mod store;
@@ -134,6 +137,8 @@ enum Action {
     Crossfade { target: String },
     /// Reserve a run for human control.
     Pin { target: String },
+    /// Take over and pin an agent process, retiring automatic shutdown.
+    Adopt { target: String },
     /// Restore agent controls.
     Unpin { target: String },
     /// Wait up to the timeout for a run to finish.
@@ -151,18 +156,35 @@ enum Action {
     },
     /// Preview dependency order without starting processes.
     Plan { service: String },
+    /// Check the current generation's configured loopback TCP or HTTP probe.
+    Health { target: String },
+    /// Explain ownership, dependencies and controls for a run or service.
+    Explain { target: String },
+    /// Check local storage, group membership, ports and supervisor state.
+    Doctor,
     /// Show the workspace process map with current runs, dependencies and runtime links.
     Graph,
     /// List recorded groups that can be stopped.
     Groups,
     /// Stop runs owned by this group, retaining shared dependencies.
-    Down { service: String },
+    Down {
+        service: String,
+        /// Preview the exact generations and actions without stopping anything.
+        #[arg(long)]
+        plan: bool,
+        /// Only execute the reviewed plan if this token still matches.
+        #[arg(long, conflicts_with = "plan")]
+        expect: Option<String>,
+    },
     /// Serve MCP over stdin and stdout.
     Mcp,
     #[command(hide = true)]
     Supervise { id: String },
     #[command(hide = true)]
     Location,
+    /// Lightweight live view for the extension's liveness check.
+    #[command(hide = true)]
+    Activity,
 }
 
 fn main() {
@@ -203,6 +225,7 @@ fn execute() -> Result<()> {
                     | Action::Restart { .. }
                     | Action::Crossfade { .. }
                     | Action::Stop { .. }
+                    | Action::Explain { .. }
                     | Action::Down { .. }
             ),
             "--reason and --session apply to launch and control actions"
@@ -234,6 +257,14 @@ fn execute() -> Result<()> {
         Action::Mcp => return mcp::serve(project),
         Action::Supervise { id } => return project.supervise(&id),
         Action::Location => json!(lifecycle::display_path(&project.storage)),
+        Action::Activity => {
+            let rows = project.active_runs()?;
+            json!(rows.iter().map(|r|json!({
+                "id":r.id,"name":r.name,"status":r.status,"pid":r.pid,
+                "actor":r.actor,"owner":r.owner,"pinned":r.pinned,
+                "pending_restart":r.status=="stopping" && project.pending_restart(r).ok().flatten().is_some()
+            })).collect::<Vec<_>>())
+        }
         Action::Ps {
             target,
             active_only,
@@ -338,6 +369,10 @@ fn execute() -> Result<()> {
             anyhow::ensure!(!cli.agent, "only humans can pin runs");
             json!(project.pin(&target, true)?)
         }
+        Action::Adopt { target } => {
+            anyhow::ensure!(!cli.agent, "only humans can adopt agent runs");
+            json!(project.adopt(&target)?)
+        }
         Action::Unpin { target } => {
             anyhow::ensure!(!cli.agent, "only humans can unpin runs");
             json!(project.pin(&target, false)?)
@@ -347,9 +382,27 @@ fn execute() -> Result<()> {
             json!(services::up(&project, &service, actor)?)
         }
         Action::Plan { service } => json!(services::plan(&project, &service)?),
+        Action::Health { target } => health::inspect(&project, &target)?,
         Action::Graph => services::graph::snapshot(&project)?,
         Action::Groups => json!(services::groups(&project)?),
-        Action::Down { service } => json!(services::down(&project, &service, actor)?),
+        Action::Down {
+            service,
+            plan,
+            expect,
+        } => {
+            if plan {
+                services::inspect::preview(&project, &service, actor)?
+            } else {
+                json!(services::down(
+                    &project,
+                    &service,
+                    actor,
+                    expect.as_deref()
+                )?)
+            }
+        }
+        Action::Explain { target } => services::inspect::explain(&project, &target, actor)?,
+        Action::Doctor => services::inspect::doctor(&project)?,
         Action::Wait { target, timeout } => json!(project.wait(&target, timeout)?),
         Action::Logs {
             target,
@@ -376,6 +429,9 @@ fn execute() -> Result<()> {
     Ok(())
 }
 fn print_result(value: &Value) -> Result<()> {
+    if display::diagnostic(value) {
+        return Ok(());
+    }
     if value.get("edges").is_some() {
         println!("{}", serde_json::to_string_pretty(value)?);
         return Ok(());
@@ -430,6 +486,12 @@ fn print_result(value: &Value) -> Result<()> {
         }
         if let Some(reason) = value["reason"].as_str() {
             println!("  Reason  {reason}");
+        }
+        if let Some(attempts) = value["recovery"]["retries"].as_u64() {
+            println!("  Retries  {attempts}/{}", value["recovery"]["max_retries"]);
+        }
+        if value["pending_restart"].is_object() {
+            println!("  Restart pending");
         }
         if let Some(ports) = value["reserved_ports"].as_array() {
             println!(

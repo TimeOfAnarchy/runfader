@@ -1,4 +1,4 @@
-use super::{Manifest, config, dependencies, groups, validate_ports};
+use super::{Manifest, claims, config, dependencies, validate_ports};
 use crate::store::{Project, Run};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -38,7 +38,10 @@ fn details(run: &Run) -> Value {
         "owner": run.client.as_ref().map_or_else(|| json!(run.actor), |s| json!(s)),
         "session": run.owner, "reason": run.reason, "exit": run.exit_code,
         "pinned": run.pinned, "started": run.created_ms, "stoppingSince": run.stop_requested_ms,
-        "shutdown": run.shutdown, "error": run.error, "crossfade": run.crossfade
+        "shutdown": run.shutdown, "error": run.error, "crossfade": run.crossfade,
+        "actor":run.actor,"lifetime":run.lifetime,"adopted":run.adopted,
+        "probe":run.probe,"recovery":run.recovery,"log_warning":run.log_warning,
+        "reserved_ports":run.reserved_ports,
     });
     row.as_object_mut()
         .unwrap()
@@ -64,12 +67,18 @@ pub fn snapshot(project: &Project) -> Result<Value> {
     let map: Decoration = config(project, "runfader.map.json")?.unwrap_or_default();
     aliases(Some(&map.nodes), |id| manifest.services.contains_key(id))?;
     let order = dependencies(&manifest, manifest.services.keys().map(String::as_str))?;
-    let inventory = project.inventory()?;
+    let mut inventory = project.visible_runs(manifest.services.keys().cloned().collect())?;
     let runs = inventory.runs;
-    let claimed: BTreeSet<_> = groups(project)?.into_iter().collect();
+    let receipts = claims(project).unwrap_or_else(|e| {
+        inventory.issues.push(crate::store::RecordIssue {
+            id: "groups.json".into(),
+            error: format!("{e:#}"),
+        });
+        Default::default()
+    });
     let mut latest = BTreeMap::new();
     for run in &runs {
-        // project.list() returns newest generations first.
+        // The inventory is ordered newest first.
         if let Some(name) = run.name.as_deref() {
             latest.entry(name).or_insert(run);
         }
@@ -123,7 +132,7 @@ pub fn snapshot(project: &Project) -> Result<Value> {
             "partial"
         };
         let mut node = json!({"id":id,"label":id,"kind":if group {"group"} else {"service"},
-            "status":status,"active":active,"total":leaves.len(),"claimed":claimed.contains(id)});
+            "status":status,"active":active,"total":leaves.len(),"claimed":receipts.contains_key(id)});
         if let Some(run) = run {
             node["run"] = details(run);
             attached.insert(&run.id);
@@ -169,6 +178,30 @@ pub fn snapshot(project: &Project) -> Result<Value> {
             .filter(|r| r.active() && !attached.contains(&r.id))
             .map(standalone),
     );
+    let mut memberships = BTreeMap::<&str, Vec<&str>>::new();
+    for (group, claims) in &receipts {
+        for claim in claims {
+            memberships.entry(&claim.id).or_default().push(group);
+        }
+    }
+    for node in &mut nodes {
+        if let Some(id) = node["run"]["id"].as_str() {
+            let groups = memberships.get(id);
+            let pending = if node["status"] == "stopping" {
+                runs.iter()
+                    .find(|r| r.id == id)
+                    .and_then(|r| project.pending_restart(r).ok().flatten())
+            } else {
+                None
+            };
+            if let Some(groups) = groups {
+                node["run"]["groups"] = json!(groups);
+            }
+            if let Some(pending) = pending {
+                node["run"]["pending_restart"] = json!(pending);
+            }
+        }
+    }
     let mut result = json!({"nodes":nodes,"edges":edges});
     if !inventory.issues.is_empty() {
         result["warnings"] = json!(inventory.issues);

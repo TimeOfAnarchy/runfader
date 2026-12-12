@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::ErrorKind,
-    net::SocketAddr,
     num::NonZeroU16,
     path::Path,
     thread,
@@ -121,7 +120,10 @@ impl Project {
         let _transition = self.transition_guard(&old)?;
         let mut launch = self.clone();
         std::mem::swap(&mut slot.port, &mut slot.next_port);
-        let addr = SocketAddr::from(([127, 0, 0, 1], slot.port.get()));
+        let probe = old.probe.clone().unwrap_or(crate::health::Probe {
+            port: slot.port.get(),
+            http: None,
+        });
         launch.ports = [slot.port].into_iter().collect();
         launch.crossfade_slot = Some(slot.clone());
         let next = launch.start_locked(
@@ -131,6 +133,8 @@ impl Project {
             actor,
             crate::store::Start {
                 previous: Some(&old),
+                recovery: None,
+                probe: Some(probe.clone()),
                 policy: crate::services::restart_policy(self, &old)?,
                 group: None,
             },
@@ -148,7 +152,7 @@ impl Project {
                     run.id,
                     run.status
                 );
-                if crate::services::tcp_ready(self, &run, addr, true)
+                if probe.ready(self, &run).is_ok()
                     && let Some(_guard) = self.try_exclusive()?
                 {
                     let source = self.resolve(&old.id)?;
@@ -160,7 +164,8 @@ impl Project {
                     let mut ready = self.read_run(&dir)?;
                     ensure!(
                         ready.status == "running"
-                            && crate::services::tcp_ready(self, &ready, addr, true),
+                            && ready.pid == run.pid
+                            && crate::endpoints::owns_port(self, &ready, slot.port.get(), true),
                         "candidate lost readiness"
                     );
                     if ready.pinned != source.pinned {

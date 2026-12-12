@@ -54,6 +54,22 @@ Try asking your agent *“What tasks can I run here? Start the web preview and t
 - **Clean up after a session.** Ask an agent to use `stop_with_session` for a temporary preview, or use **Stop Agent Runs** to stop unpinned agent processes in the project.
 - **Bring up a stack.** Define services and dependencies in `runfader.json`. The process map shows their launch order and which services are running. [Services and dependencies](docs/reference.md#groups-and-dependencies)
 
+## Understand a running project
+
+Select a run on the process map to see its groups, dependencies, owner and retry count. **Check health** tests the configured local endpoint. **Review shutdown…** shows which processes will stop and which other groups still need them.
+
+```sh
+runfader ps --active-only
+runfader explain api
+runfader health api
+runfader down dev --plan
+runfader doctor
+```
+
+To keep a preview after the agent disconnects, choose **Take Over Agent Run…** or run `runfader adopt RUN_ID`. This preserves the running process, pins it and retires its session and time limits. You can then stop the other runs from that session with `runfader stop-agent-runs --owner SESSION_ID`.
+
+Services can opt into [HTTP readiness and bounded retries](docs/reference.md#readiness-and-automatic-retries). Both are disabled by default.
+
 Runfader tracks processes launched through its sidebar, CLI, or MCP server. Existing terminals stay with the program that launched them. Interactive tasks that need keyboard input still belong in a terminal.
 
 [Log filters and readiness checks](docs/reference.md#waiting-and-diagnosing-runs) · [Shutdown rules](docs/reference.md#stopping-a-service) · [Build from source](docs/reference.md#build-from-source) · [MIT license](LICENSE)

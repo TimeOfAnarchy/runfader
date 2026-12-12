@@ -406,3 +406,346 @@ test('bulk stop can cancel only a chosen session’s pending restart', async (t)
   await call('stop', worker.id, '--force');
   assert.equal((await call('ps')).length, 1);
 });
+
+test('reviewing a shutdown reports independent and shared members and guards stale plans', async (t) => {
+  const { call, current } = await fixture(t, {
+    db: { argv: idle },
+    cache: { argv: idle },
+    api: { argv: idle, depends_on: ['db', 'cache'] },
+    stack: { depends_on: ['api'] },
+    tests: { depends_on: ['db'] },
+  });
+  const cache = await call('run', '--name', 'cache', '--', ...idle);
+  const [db, , api] = await call('up', 'stack');
+  await call('up', 'tests');
+  const plan = await call('down', 'stack', '--plan');
+  assert.equal(plan.can_apply, true);
+  assert.deepEqual(
+    plan.steps.map((s) => [s.name, s.action]),
+    [
+      ['api', 'stop'],
+      ['cache', 'independent'],
+      ['db', 'shared'],
+    ],
+  );
+  assert.equal((await current(api.id)).status, 'running');
+  const info = await call('explain', 'db');
+  assert.deepEqual(info.run.groups, ['stack', 'tests']);
+  assert.deepEqual(info.dependents, ['api', 'stack', 'tests']);
+  const next = await call('restart', api.id);
+  await assert.rejects(call('down', 'stack', '--expect', plan.token), /plan changed/);
+  assert.equal((await current(next.id)).status, 'running');
+  const latest = await call('explain', 'stack');
+  assert.deepEqual(
+    (await call('down', 'stack', '--expect', latest.down.token)).map((r) => r.id),
+    [next.id],
+  );
+  for (const r of [db, cache]) assert.equal((await current(r.id)).status, 'running');
+});
+test('a preview never authorizes a newly exclusive dependency during a long drain', async (t) => {
+  const { call, current } = await fixture(t, {
+    db: { argv: idle },
+    alpha: { argv: idle, depends_on: ['db'], shutdown: drain },
+    beta: { depends_on: ['db'] },
+  });
+  const [db, a] = await call('up', 'alpha');
+  await call('up', 'beta');
+  const plan = await call('down', 'alpha', '--plan');
+  const pending = call('down', 'alpha', '--expect', plan.token).then(
+    () => null,
+    (e) => e,
+  );
+  await until(async () => (await current(a.id)).status === 'stopping');
+  await call('down', 'beta');
+  await call('stop', a.id, '--force');
+  assert.match((await pending).message, /plan changed/);
+  assert.equal((await current(db.id)).status, 'running');
+  assert.deepEqual(
+    (await call('down', 'alpha')).map((r) => r.id),
+    [db.id],
+  );
+});
+test('HTTP health gates dependents, ignores redirects, bounds slow responses and distinguishes an unprobed process', async (t) => {
+  const [port] = await ports();
+  const server = node(
+    "const fs=require('fs');require('http').createServer((req,res)=>{if(req.url!='/ready'){fs.writeFileSync('wrong','');res.end();return}if(fs.existsSync('slow'))return;res.writeHead(fs.existsSync('ready')?204:302,{Location:'/wrong'});res.end()}).listen(" +
+      port +
+      ",'127.0.0.1');setTimeout(()=>process.exit(0),25000)",
+  );
+  const { call, write, exists } = await fixture(t, {
+    api: { argv: server, ready_tcp: port, ready_http: { path: '/ready', status: 204 } },
+    worker: { argv: idle, depends_on: ['api'] },
+  });
+  const start = call('up', 'worker');
+  const probe = await until(async () => {
+    const r = (await call('ps')).find((r) => r.name === 'api');
+    if (!r) return;
+    const h = await call('health', r.id);
+    return h.http_status === 302 && h;
+  });
+  assert.equal(probe.ready, false);
+  assert.equal((await call('ps')).length, 1);
+  assert.equal(await exists('wrong'), null);
+  await write('ready');
+  const [api, worker] = await start;
+  assert.deepEqual(api.reserved_ports, [port]);
+  const healthy = await call('health', 'api');
+  assert.equal(healthy.ready, true);
+  assert.equal(healthy.url, 'http://127.0.0.1:' + port);
+  assert.equal((await call('health', worker.id)).ready, null);
+  await write('slow');
+  const slow = await call('health', api.id);
+  assert.equal(slow.ready, false);
+  assert.ok(slow.elapsed_ms < 2500);
+  assert.equal(slow.status, 'running');
+});
+test('HTTP checks reject non-local targets and invalid status before starting anything', async (t) => {
+  for (const ready_http of [
+    { path: 'http://example.test/' },
+    { path: '//remote' },
+    { path: '/ready\r\nHost: test' },
+    { path: '/', status: 600 },
+  ]) {
+    const { call } = await fixture(t, { api: { argv: idle, ready_tcp: 1234, ready_http } });
+    await assert.rejects(call('up', 'api'), /ready_http/);
+    assert.deepEqual(await call('ps'), []);
+  }
+});
+test('doctor localizes invalid history, manifest directory and conflicting ports without starting services', async (t) => {
+  const probe = net.createServer().listen(0, '127.0.0.1');
+  t.after(() => probe.close());
+  await once(probe, 'listening');
+  const { call, dir } = await fixture(t, {
+    api: { argv: idle, cwd: 'does-not-exist', ports: [probe.address().port] },
+  });
+  const bad = path.join(dir, 'r-1000000000000-damaged');
+  await fs.mkdir(bad);
+  await fs.writeFile(path.join(bad, 'state.json'), '{');
+  const result = await call('doctor');
+  assert.equal(result.ok, false);
+  assert.equal(result.active, 0);
+  assert.deepEqual(result.issues.map((i) => i.code).sort(), [
+    'missing_cwd',
+    'port_unavailable',
+    'unreadable_record',
+  ]);
+  assert.equal(await fs.readFile(path.join(bad, 'state.json'), 'utf8'), '{');
+});
+test('adoption pins the same generation, preserves history and releases group ownership', async (t) => {
+  const { call, current } = await fixture(t, { api: { argv: idle }, dev: { depends_on: ['api'] } });
+  const [api] = await call('--agent', '--session', 'a', 'up', 'dev');
+  await assert.rejects(call('--agent', 'adopt', api.id), /only humans/);
+  const kept = await call('adopt', api.id);
+  assert.equal(kept.pid, api.pid);
+  assert.equal(kept.adopted.owner, 'cli-a');
+  assert.equal(kept.pinned, true);
+  assert.equal(kept.actor, 'human');
+  await assert.rejects(call('--agent', 'stop', api.id), /pinned/);
+  assert.equal((await call('down', 'dev', '--plan')).steps[0].action, 'independent');
+  assert.deepEqual(await call('down', 'dev'), []);
+  assert.equal((await current(api.id)).status, 'running');
+});
+
+test('opt-in recovery preserves identity, output and ports across a failed attempt', async (t) => {
+  const [port] = await ports();
+  const argv = node(
+    "const fs=require('fs');if(!fs.existsSync('once')){fs.writeFileSync('once','');console.log('first attempt');process.exit(7)} const s=require('net').createServer(c=>c.end()).listen(" +
+      port +
+      ",'127.0.0.1',()=>console.log('second attempt'));setTimeout(()=>process.exit(0),20000)",
+  );
+  const { call, current } = await fixture(t, {
+    worker: { argv, ports: [port], restart_on_failure: { max_retries: 2, delay_ms: 900 } },
+    dev: { depends_on: ['worker'] },
+  });
+  const [first] = await call('--agent', '--session', 'a', 'up', 'dev');
+  const gap = await until(async () => {
+    const r = await current(first.id);
+    return r.recovery.next_retry_ms && r;
+  });
+  assert.equal(gap.status, 'starting');
+  assert.equal(gap.pid, null);
+  await assert.rejects(
+    call('run', '--name', 'other', '--port', String(port), '--', ...idle),
+    /reserved/,
+  );
+  const live = await until(async () => {
+    const r = await call('ps', 'worker');
+    return r.ports?.includes(port) && r;
+  });
+  assert.equal(live.id, first.id);
+  assert.equal(live.owner, 'cli-a');
+  assert.equal(live.recovery.retries, 1);
+  assert.equal(live.recovery.last_exit_code, 7);
+  const logs = await call('logs', first.id);
+  assert.match(logs.text, /first attempt[\s\S]+Retry 1\/2[\s\S]+second attempt/);
+  assert.equal((await call('down', 'dev'))[0].id, first.id);
+  assert.equal((await call('ps')).length, 1);
+});
+test('recovery is bounded and ignores successful exits, rejects invalid policies', async (t) => {
+  const argv = node("console.log('start');process.exit(3)");
+  const policy = { max_retries: 2, delay_ms: 100 };
+  const { call } = await fixture(t, {
+    fail: { argv, restart_on_failure: policy },
+    ok: { argv: node('process.exit(0)'), restart_on_failure: {} },
+    invalid: { argv, ready_tcp: 8010, crossfade_port: 8011, restart_on_failure: {} },
+    bad: { argv, restart_on_failure: { max_retries: 100 } },
+  });
+  const [fail] = await call('up', 'fail');
+  const stopped = await call('wait', fail.id, '--timeout', '6');
+  assert.equal(stopped.status, 'failed');
+  assert.equal(stopped.exit_code, 3);
+  assert.equal(stopped.recovery.retries, 2);
+  assert.equal((await call('logs', fail.id)).text.match(/^start/gm).length, 3);
+  const [ok] = await call('up', 'ok');
+  assert.equal((await call('wait', ok.id)).recovery.retries, 0);
+  await assert.rejects(call('up', 'invalid'), /without crossfade/);
+  await assert.rejects(call('up', 'bad'), /max_retries/);
+});
+test('stops, group teardown, and pins suppress scheduled attempts', async (t) => {
+  const argv = node("require('fs').appendFileSync('starts','x');process.exit(42)");
+  for (const action of ['stop', 'down', 'pin']) {
+    const { call, current, root } = await fixture(t, {
+      worker: { argv, restart_on_failure: { delay_ms: 700 } },
+    });
+    const [run] = await call('up', 'worker');
+    await until(async () => (await current(run.id)).recovery?.next_retry_ms);
+    await call(action, 'worker');
+    const done = await call('wait', run.id, '--timeout', '3');
+    assert.equal(done.status, action === 'pin' ? 'failed' : 'stopped');
+    assert.equal(done.recovery.retries, 0);
+    assert.equal(await fs.readFile(path.join(root, 'starts'), 'utf8'), 'x');
+  }
+});
+test('HTTP startup waits through a retry and uses the new listener PID', async (t) => {
+  const [port] = await ports();
+  const argv = node(
+    "const fs=require('fs');if(!fs.existsSync('once')){fs.writeFileSync('once','');process.exit(2)}require('http').createServer((req,res)=>res.end('ok')).listen(" +
+      port +
+      ",'127.0.0.1');setTimeout(()=>process.exit(0),20000)",
+  );
+  const { call } = await fixture(t, {
+    api: {
+      argv,
+      ready_tcp: port,
+      ready_http: { path: '/' },
+      restart_on_failure: { delay_ms: 150 },
+    },
+    ui: { argv: idle, depends_on: ['api'] },
+  });
+  const [api, ui] = await call('up', 'ui');
+  assert.equal(api.recovery.retries, 1);
+  assert.equal(ui.status, 'running');
+  assert.equal((await call('health', api.id)).ready, true);
+});
+
+test('a known unstarted claim can be retired without guessing at a live process', async (t) => {
+  const { dir, call } = await fixture(t, { api: { argv: idle } });
+  const [old] = await call('up', 'api');
+  await call('stop', old.id, '--force');
+  const id = 'r-' + Date.now() + '-staged';
+  const staging = path.join(dir, id);
+  const intent = JSON.parse(await fs.readFile(path.join(dir, old.id, 'intent.json'), 'utf8'));
+  await fs.mkdir(staging);
+  await fs.writeFile(
+    path.join(staging, 'intent.json'),
+    JSON.stringify({ ...intent, id, log_path: path.join(staging, 'output.log') }),
+  );
+  await fs.writeFile(path.join(staging, 'preparing'), '');
+  await fs.writeFile(
+    path.join(dir, 'groups.json'),
+    JSON.stringify({ api: [{ id, owned: true, service: 'api' }] }),
+  );
+  assert.equal((await call('doctor')).ok, false);
+  assert.deepEqual(await call('down', 'api'), []);
+  assert.equal((await call('ps', id)).status, 'failed');
+  await assert.rejects(call('supervise', id), /already supervised/);
+  assert.equal((await call('up', 'api'))[0].status, 'running');
+});
+test(
+  'a busy state file during retry does not kill a healthy replacement',
+  { skip: !windows },
+  async (t) => {
+    const argv = node(
+      "const fs=require('fs');if(!fs.existsSync('once')){fs.writeFileSync('once','');process.exit(2)}fs.writeFileSync('pid',String(process.pid));setTimeout(()=>{},18000)",
+    );
+    const { call, root, dir, current, withReader, exists } = await fixture(t, {
+      api: { argv, restart_on_failure: { delay_ms: 1800 } },
+    });
+    const [first] = await call('up', 'api');
+    await until(async () => (await current(first.id)).recovery?.next_retry_ms);
+    let pid;
+    await withReader(path.join(dir, first.id, 'state.json'), async () => {
+      await until(() => exists('pid'));
+      pid = Number(await fs.readFile(path.join(root, 'pid'), 'utf8'));
+      await delay(1050);
+      assert.ok(pid > 0);
+      assert.doesNotThrow(() => process.kill(pid, 0));
+    });
+    await until(async () => (await current(first.id)).pid === pid);
+    assert.equal((await call('stop', first.id, '--force')).status, 'stopped');
+  },
+);
+
+test('the map refreshes cached IDs, newly declared services and damaged group warnings', async (t) => {
+  const { call, dir, write } = await fixture(t, { dev: { argv: idle } });
+  const [old] = await call('up', 'dev');
+  const archived = await call('run', '--name', 'second', '--', ...idle);
+  await call('stop', archived.id, '--force');
+  const map = () => call('graph');
+  assert.equal((await map()).nodes[0].run.id, old.id);
+  assert.equal((await map()).nodes.length, 1);
+  await write(
+    'runfader.json',
+    JSON.stringify({ services: { dev: { argv: idle }, second: { argv: idle } } }),
+  );
+  const expanded = await map();
+  assert.equal(expanded.nodes.find((n) => n.id === 'second').run.id, archived.id);
+  const next = await call('restart', old.id);
+  assert.equal((await map()).nodes.find((n) => n.id === 'dev').run.id, next.id);
+  await fs.appendFile(path.join(dir, 'groups.json'), '?');
+  const partial = await map();
+  assert.equal(partial.nodes.find((n) => n.id === 'dev').run.id, next.id);
+  assert.ok(partial.warnings.some((w) => w.id === 'groups.json'));
+  assert.ok((await call('doctor')).issues.some((i) => i.code === 'invalid_groups'));
+});
+
+test(
+  'Linux verifies the private session when a retry survives with a stale PID record',
+  { skip: process.platform !== 'linux' },
+  async (t) => {
+    const argv = node(
+      "const fs=require('fs');if(!fs.existsSync('once')){fs.writeFileSync('once','');process.exit(4)}fs.writeFileSync('replacement',JSON.stringify({pid:process.pid,parent:process.ppid}));setInterval(()=>{if(fs.existsSync('leave'))process.exit(0)},40);setTimeout(()=>process.exit(1),20000)",
+    );
+    const { call, dir, root, write, exists, current } = await fixture(t, {
+      worker: { argv, restart_on_failure: { delay_ms: 600 } },
+    });
+    const [first] = await call('up', 'worker');
+    const waiting = await until(async () => {
+      const r = await current(first.id);
+      return r.recovery.next_retry_ms && r;
+    });
+    try {
+      await until(() => exists('replacement'));
+      const child = JSON.parse(await fs.readFile(path.join(root, 'replacement'), 'utf8'));
+      const supervisor = JSON.parse(
+        await fs.readFile(path.join(dir, first.id, 'socket-scope.json'), 'utf8'),
+      );
+      assert.equal(child.parent, supervisor.pid);
+      assert.ok(child.parent > 1 && child.parent !== process.pid);
+      process.kill(child.parent, 'SIGKILL');
+      await until(async () => (await current(first.id)).status === 'lost');
+      // Simulate the last durable state being either side of the failed attempt.
+      for (const stale of [waiting, first]) {
+        await fs.writeFile(path.join(dir, first.id, 'state.json'), JSON.stringify(stale));
+        await assert.rejects(call('stop', first.id), /recovery session/);
+        await assert.rejects(call('up', 'worker'), /recovery session/);
+        assert.doesNotThrow(() => process.kill(child.pid, 0));
+      }
+    } finally {
+      await write('leave');
+    }
+    await until(
+      async () => (await call('stop', first.id).catch(() => null))?.stop_method === 'recovered',
+    );
+  },
+);

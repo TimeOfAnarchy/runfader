@@ -9,11 +9,16 @@ const { colorLog } = require('./color-log');
 const { runStatus } = require('./run-status');
 const { historyTasks, runCount, clearHistory } = require('./history');
 const { dashboards } = require('./dashboard');
+const { planLines, explainLines, doctorLines, describeHealth } = require('./diagnostics');
 const ru = vscode.env.language.startsWith('ru');
 const ui = (en, translated) => (ru ? translated : en);
 const pickTitle = ui('Run a task…', 'Запустить задачу…');
 const mapTitle = ui('Process map', 'Карта процессов');
 const runActions = {
+  explain: [ui('Explain run', 'Владелец и зависимости')],
+  health: [ui('Check service health', 'Проверить готовность'), r => isLive(r.status) && r.probe],
+  adopt: [ui('Take over agent run', 'Забрать процесс агента'), r => r.actor === 'agent' && r.status === 'running' && (!r.crossfade || r.name)],
+  cancelRestart: [ui('Cancel pending restart', 'Отменить перезапуск'), r => r.pending_restart],
   stop: [ui('Stop', 'Остановить'), r => ['starting', 'running', 'lost'].includes(r.status)],
   forceStop: [ui('Force stop', 'Завершить принудительно'), r => isLive(r.status) && r.shutdown],
   restart: [ui('Restart', 'Перезапустить'), (r, latest) => latest && (!r.crossfade || r.name)],
@@ -46,6 +51,7 @@ function activate(context) {
   const warnings = new Map();
   const retryFolders = new Set();
   const channel = vscode.window.createOutputChannel('Runfader');
+  const diagnostics = vscode.window.createOutputChannel('Runfader · ' + ui('Diagnostics', 'Диагностика'));
   const colors = colorLog();
   const status = runStatus(vscode, ui, (item) => showLog(item, { follow: false }), reportError);
   const workspaces = () =>
@@ -93,7 +99,7 @@ function activate(context) {
           windowsHide: true,
           encoding: 'utf8',
           maxBuffer: 16 * 1024 * 1024,
-          timeout: ['location', 'graph', 'ps'].includes(args[0]) ? 10000 : 0,
+          timeout: ['location', 'graph', 'ps', 'activity'].includes(args[0]) ? 10000 : 0,
         },
         (err, stdout, stderr) => {
           if (err) {
@@ -184,7 +190,7 @@ function activate(context) {
     if (closed || loading || probing) return;
     probing = true;
     const key = runs => JSON.stringify(runs.filter(r => isLive(r.status))
-      .map(r => [r.id, r.status, r.pid, r.pinned, r.name, r.owner, r.actor]));
+      .map(r => [r.id, r.status, r.pid, r.pinned, r.name, r.owner, r.actor, !!r.pending_restart]));
     try {
       await Promise.all(workspaces().map(async folder => {
         const id = folder.uri.toString();
@@ -192,7 +198,7 @@ function activate(context) {
         if (!watched.has(id) || !prior || retryFolders.has(id)) return schedule();
         if (!prior.some(r => isLive(r.status))) return;
         try {
-          if (key(await cli(folder, 'ps', '--active-only')) !== key(prior)) schedule();
+          if (key(await cli(folder, 'activity')) !== key(prior)) schedule();
         } catch { schedule(); }
       }));
     } finally { probing = false; }
@@ -379,6 +385,10 @@ function activate(context) {
         [r.client || r.actor, r.owner?.startsWith('mcp-') ? r.owner.slice(4, 12) : r.owner]
           .filter(Boolean).join(' · '),
         r.reason,
+        r.recovery?.next_retry_ms && ui('Retry pending', 'Ожидает повтора'),
+        r.pending_restart && ui('Restart pending', 'Ожидает перезапуска'),
+        r.adopted && ui('Adopted', 'Передан разработчику'),
+        r.log_warning && ui('Log warning', 'Проблема журнала'),
         r.pinned ? 'pinned' : '',
       ]
         .filter(Boolean)
@@ -429,6 +439,9 @@ function activate(context) {
         (r.status === 'stopping' ? 'stopping' : live ? 'live' : 'finished') +
         (live && r.shutdown ? '-force' : '') +
         (r.crossfade && r.name && r.status === 'running' ? '-crossfade' : '') +
+        (runActions.health[1](r) ? '-probe' : '') +
+        (runActions.adopt[1](r) ? '-adoptable' : '') +
+        (r.pending_restart ? '-restarting' : '') +
         '-' +
         (r.pinned ? 'pinned' : 'free');
       row.command = {
@@ -639,7 +652,86 @@ function activate(context) {
     const folder = await pickFolder();
     if (folder) await stopAgentRuns(folder);
   });
+  register('stopSession', async () => {
+    const folder = await pickFolder();
+    if (!folder) return;
+    const sessions = new Map();
+    for (const r of await cli(folder, 'ps', '--active-only')) {
+      if (r.pinned) continue;
+      const owner = r.pending_restart?.owner || (r.actor === 'agent' && r.owner);
+      if (!owner) continue;
+      const names = sessions.get(owner) || [];
+      names.push(runLabel(r));
+      sessions.set(owner, names);
+    }
+    if (!sessions.size) return vscode.window.showInformationMessage(ui('No unpinned sessions.', 'Нет сессий с незакреплёнными процессами.'));
+    const choice = await vscode.window.showQuickPick([...sessions].map(([label, names]) =>
+      ({label, detail: names.join(', ')})), {title: ui('Stop unpinned runs for a session', 'Остановить незакреплённые процессы сессии')});
+    if (choice) await stopAgentRuns(folder, choice.label);
+  });
+  function showReport(folder, lines) {
+    diagnostics.replace([folder.name, '', ...lines].join('\n'));
+    diagnostics.show(true);
+  }
+  async function doctor(folder) {
+    const result = await cli(folder, 'doctor');
+    showReport(folder, doctorLines(result, ui));
+    return result;
+  }
+  register('doctor', async () => {
+    const folder = await pickFolder();
+    if (folder) return doctor(folder);
+  });
+  async function previewDown(folder, name) {
+    const plan = await cli(folder, 'down', name, '--plan');
+    const detail = planLines(plan, ui).join('\n');
+    if (!plan.can_apply) return vscode.window.showWarningMessage(
+      ui('Cannot stop ', 'Остановка недоступна · ') + name, {modal: true, detail});
+    const action = ui('Apply plan', 'Выполнить план');
+    const confirmed = await vscode.window.showWarningMessage(
+      ui('Stop group ', 'Остановить группу ') + name + '?', {modal: true, detail}, action);
+    if (confirmed === action) await cli(folder, 'down', name, '--expect', plan.token);
+  }
+  async function openService(folder, id) {
+    const check = await cli(folder, 'health', id);
+    if (check.ready === true && check.kind === 'http' && /^http:\/\/127\.0\.0\.1:\d+$/.test(check.url))
+      return vscode.env.openExternal(vscode.Uri.parse(check.url));
+    vscode.window.showWarningMessage(describeHealth(check, ui));
+  }
+  async function inspectRun(folder, id, action) {
+    if (action === 'health') {
+      const result = await cli(folder, 'health', id);
+      const open = ui('Open in browser', 'Открыть в браузере');
+      const clicked = await vscode.window.showInformationMessage(describeHealth(result, ui),
+        ...(result.url && result.ready ? [open] : []));
+      if (clicked === open) await openService(folder, id);
+      return result;
+    }
+    if (action === 'explain') {
+      const info = await cli(folder, 'explain', id);
+      showReport(folder, explainLines(info, ui));
+      return info;
+    }
+    if (action === 'adopt') {
+      const take = ui('Take over', 'Забрать');
+      const confirmed = await vscode.window.showInformationMessage(
+        ui('Take over this agent run?', 'Забрать процесс агента?'),
+        { modal: true, detail: id + '\n' + ui(
+          'Keep this process pinned after session shutdown and group teardown. Dependencies remain under their existing owners.',
+          'Процесс останется закреплённым после закрытия сессии и остановки группы. У зависимостей сохранятся прежние владельцы.') }, take);
+      if (confirmed !== take) return;
+      await cli(folder, 'adopt', id);
+    } else if (action === 'cancelRestart') await cli(folder, 'cancel-restart', id);
+    await refresh();
+  }
+  for (const action of ['explain', 'adopt', 'health', 'cancelRestart']) {
+    register(action, async item => {
+      if (!item?.run) item = await pickRun(action);
+      if (item?.run) return inspectRun(item.folder, item.run.id, action);
+    });
+  }
   const board = dashboards(context, {
+    doctor, inspectRun, previewDown, openService,
     cli,
     choose,
     stopAgentRuns,
@@ -728,7 +820,8 @@ function activate(context) {
         title: (verb === 'up' ? 'Start' : 'Stop') + ' service or group',
       });
       if (name) {
-        await cli(folder, verb, name);
+        if (verb === 'down') await previewDown(folder, name);
+        else await cli(folder, verb, name);
         await refresh();
       }
     });
@@ -758,6 +851,7 @@ function activate(context) {
     view,
     changed,
     channel,
+    diagnostics,
     colors,
     status,
     vscode.workspace.onDidChangeWorkspaceFolders(schedule),

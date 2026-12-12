@@ -15,6 +15,26 @@ const STRING: u8 = 3;
 const STRING_ESC: u8 = 4;
 const ESC_INTERMEDIATE: u8 = 5;
 
+// A suspended viewer must not stall rotation and fill the service pipe.
+fn log_lock(dir: &Path, shared: bool) -> Result<File> {
+    let file = lock_file(&dir.join("log.lock"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        let acquired = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match acquired {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            Err(e) => return Err(e).context("log is busy"),
+        }
+    }
+}
+
 // Consume one raw byte. Carry state across reads, pages and rotated segments.
 pub(super) fn visible(state: &mut u8, b: u8) -> bool {
     let next = match (*state, b) {
@@ -182,8 +202,7 @@ impl Writer<'_> {
     }
 
     fn rotate(&mut self) -> Result<()> {
-        let lock = lock_file(&self.dir.join("log.lock"))?;
-        lock.lock()?;
+        let _lock = log_lock(self.dir, false)?;
         self.retire()?;
         let active = self.dir.join("output.log");
         let dest = self.dir.join(format!(
@@ -399,8 +418,7 @@ pub(super) struct Snapshot<'a> {
 impl<'a> Snapshot<'a> {
     pub fn open(run: &'a Run) -> Result<Self> {
         let dir = run.log_path.parent().context("missing log directory")?;
-        let lock = lock_file(&dir.join("log.lock"))?;
-        lock.lock_shared()?;
+        let lock = log_lock(dir, true)?;
         let mut parts = archives(dir)?;
         let (base, initial) = parts
             .last()
