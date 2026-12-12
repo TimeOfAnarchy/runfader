@@ -140,9 +140,49 @@ Group watches return `matched`, `timeout` or `all_finished`. The default event i
 
 Short failures prefer up to three error lines from the newest 1 MiB and fall back to a supervisor error or the log tail. The excerpt is capped at 512 bytes plus a possible ellipsis. Use the ID for further diagnosis. Line-mode `logs` omits false `more` and `scan_limited` flags, zero `omitted_long_lines` and unused timestamp metadata. Missing flags mean false.
 
-To reproduce the token comparison, install Python's `tiktoken` and Node.js. Run `python scripts/token-benchmark.py PATH_TO_NEW_BINARY --baseline PATH_TO_0.13.0_BINARY`. The script starts temporary test projects, checks that the expected errors are found, and fails if the median exceeds the defined budgets. Omit `--baseline` to enforce the budgets alone.
+### Runfader vs Codex exec_command
 
-It counts the tool name, arguments and returned text using `o200k_base`, with definitions and instructions counted separately. The baseline uses `run` → `wait_for` → `logs` for a failed test and `up` → `wait_any` for nine workers. The new paths are `check` and `up` with `wait`. These synthetic measurements exclude client protocol wrappers, caching, reasoning and billing. A short shell command or an exact shell filter can cost fewer tokens.
+[Interactive chart](https://timeofanarchy.github.io/runfader/#tokens) · [All five samples and medians](token-results.json) · [Benchmark script](../scripts/token-benchmark.py)
+
+The question is how much text an agent needs to send and receive to learn whether a test passed, or which assertion failed. Each option gets the same synthetic Node.js workload and starts in the project directory. For each task we count one request and its result.
+
+| Task | Codex `exec_command` | Runfader MCP |
+| --- | --- | --- |
+| Check the exit code after a one-line success | `node check.cjs short` | `check` with the same argument vector |
+| Find the failed assertion on line 4 of 8 | `node check.cjs test 8` | `check` |
+| Find the failed assertion on line 60 of 120 | `node check.cjs test 120` | `check` |
+| Identify a failed worker and its assertion | `node group.cjs` | `up` with `{"wait":10,"service":"checks","reason":"Check cart tests"}` |
+
+The filtered shell run appends ` | Select-String '^ERROR' -Raw; exit $LASTEXITCODE` to each command. This assumes the error format is known in advance. It discards the passing lines and preserves the exit code. The success case needs only that code. Every failing run must return code 1 and the message `cart.test.js:42 expected 3 items, got 2`.
+
+Both group launchers are already configured. They use the same nine commands from `runfader.json`. Each worker prints 15 progress lines and only `job6` fails. The shell launcher waits for all nine. Runfader reports the first failure while other workers can keep running. The benchmark checks the worker name and error, and cleans up its own processes. The counts cover the first answer only. Timing and follow-up log reads are outside the comparison.
+
+#### Counting tokens
+
+For example, the 120-line test sends one of these requests.
+
+```json
+{"name":"exec_command","arguments":{"cmd":"node check.cjs test 120"}}
+```
+
+```json
+{"name":"check","arguments":{"argv":["node","check.cjs","test","120"],"reason":"Check cart tests"}}
+```
+
+We tokenize the compact request JSON and the response separately with `tiktoken` and `o200k_base`, then add the counts. For the shell we use `exit_code=N`, a newline and the command output with LF line endings. For MCP we use the exact text of the tool result, including the run ID. Run IDs can change the count slightly. The separate `watch` sample in the JSON checks that `wait_group` can recover the same failure. It is outside the `up` measurement.
+
+These are per-call token counts with the tools available. They exclude tool definitions on both sides, client wrappers, routing prefixes, prompts, model reasoning, caching and billing. Loading the entire Runfader tool list would add 2,190 tokens plus 37 for its instructions in this encoding. For example, saving 1,521 tokens per 120-line check would offset 2,227 extra tokens on the second such check. Against the exact filter there is no saving in these samples. Clients can load tools differently.
+
+#### Reproduce the comparison
+
+Use Node.js, Python 3 and PowerShell 7 (`pwsh`). Run the following from the repository root with the path to an unpacked Runfader executable and a new filename for the report.
+
+```sh
+python -m pip install tiktoken==0.14.0
+python scripts/token-benchmark.py PATH_TO_RUNFADER --powershell --repeats 5 --report local-results.json
+```
+
+The script uses fresh temporary projects and a real stdio MCP server. It replays the shell commands locally, so it needs no Codex account. For the published results we also ran all eight command variants five times through Codex’s native `exec_command`. The 40 normalized token counts matched the local replay. The JSON includes the executable checksum and runtime versions. Omit `--powershell` to measure only unfiltered Node output and MCP. The script fails on unexpected results or if median MCP counts exceed its regression budgets.
 
 ### Waiting and diagnosing runs
 
@@ -355,7 +395,7 @@ The packaging script writes the executable, CLI archive and VSIX to `dist/`. It 
 
 ### Additional checks
 
-For keyboard and resize tests, make `node-pty` and `@xterm/headless` available to Node through `NODE_PATH` or a local installation. Run `node scripts/test-tui.cjs`. Set `RUNFADER_TEST_BINARY` to test an unpacked release. The test creates a private workspace and stops its own processes. The [token benchmark](#compact-agent-workflows) uses a separate temporary project.
+For keyboard and resize tests, make `node-pty` and `@xterm/headless` available to Node through `NODE_PATH` or a local installation. Run `node scripts/test-tui.cjs`. Set `RUNFADER_TEST_BINARY` to test an unpacked release. The test creates a private workspace and stops its own processes. The [token benchmark](#runfader-vs-codex-exec_command) uses a separate temporary project.
 
 The [project website](https://timeofanarchy.github.io/runfader/) is static. Preview `docs/index.html` directly or serve `docs` on localhost. The example runs entirely in the browser. The videos use the real terminal dashboard and the extension's process map with a test MCP client.
 

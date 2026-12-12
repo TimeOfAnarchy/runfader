@@ -1,6 +1,6 @@
 # Runfader
 
-[Try the browser demo](https://timeofanarchy.github.io/runfader/) · [Download 0.14.0](https://github.com/TimeOfAnarchy/runfader/releases/tag/v0.14.0) · [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) · [Connect an agent](#connect-a-coding-agent) · [Reference](docs/reference.md)
+[Try the browser demo](https://timeofanarchy.github.io/runfader/) · [Compare token counts](#runfader-vs-codex-exec_command) · [Download 0.14.0](https://github.com/TimeOfAnarchy/runfader/releases/tag/v0.14.0) · [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) · [Connect an agent](#connect-a-coding-agent) · [Reference](docs/reference.md)
 
 Runfader is a local process manager for your terminal, VS Code and coding agents. See who started a dev server, follow its logs, check CPU and memory, and stop the exact run you selected.
 
@@ -70,14 +70,27 @@ Try asking your agent *“What tasks can I run here? Start the web preview and t
 
 ## Keep agent responses short
 
-Use `check` for one-off tests. It returns a run ID and exit code, plus a short excerpt on failure. Use the ID to retrieve more of the retained log. For a stack, `up` with `wait` can report the first failure in one request. Use `wait_group` for an existing group.
+Use [`check`](docs/reference.md#compact-agent-workflows) for one-off tests. It returns a run ID and exit code, plus a short excerpt on failure. Use the ID to retrieve more of the retained log. For a stack, `up` with `wait` can report the first failure in one request. Use `wait_group` for an existing group.
 
 ```sh
 runfader check -- npm test
 runfader summary
 ```
 
-[Compact MCP requests and reproducible token measurements](docs/reference.md#compact-agent-workflows)
+### Runfader vs Codex exec_command
+
+Finding one failed assertion in 120 lines took **64 tokens with Runfader** and **1,585 with full shell output**. A PowerShell filter that knew the error prefix used **53**. Runfader keeps the log locally so the agent can look up more context by run ID.
+
+| Synthetic task | `exec_command` full | `exec_command` filtered | Runfader MCP |
+| --- | ---: | ---: | ---: |
+| Find the failure in 120 lines | 1,585 | 53 | 64 |
+| Find the failure in 8 lines | 129 | 53 | 64 |
+| Check a one-line success | 25 | 36 | 44 |
+| Identify the failed worker out of 9 | 1,927 | 52 | 77 |
+
+Each cell is the median token count for one request plus its result over five runs (Runfader 0.14.0, Windows, `o200k_base`). Plain shell was cheapest for one passing test. The filter keeps only lines starting with `ERROR` and preserves the exit code. Counts exclude session setup, client wrappers and model reasoning. Loading all Runfader tool definitions and instructions separately would add 2,227 tokens.
+
+[Interactive comparison](https://timeofanarchy.github.io/runfader/#tokens) · [Method and reproduction steps](docs/reference.md#runfader-vs-codex-exec_command) · [All five runs](docs/token-results.json)
 
 ## Working with several agents
 

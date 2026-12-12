@@ -19,8 +19,8 @@
     <link rel="canonical" href="https://timeofanarchy.github.io/runfader/" />
     <title>Runfader · Local processes for developers and coding agents</title>
     <link rel="icon" href="media/icon.png" />
-    <link rel="stylesheet" href="site.css" />
-    <script defer src="site.js"></script>
+    <link rel="stylesheet" href="site.css?v=2" />
+    <script defer src="site.js?v=2"></script>
     <noscript
       ><style>
         .actions,
@@ -64,6 +64,7 @@
       <a class="brand" href="#top"><img src="media/icon.png" width="35" height="35" alt="" />Runfader</a>
       <nav>
         <a data-ru="Видео" href="#watch">Videos</a>
+        <a data-ru="Токены" href="#tokens">Tokens</a>
         <a data-ru="Установка" href="#install">Install</a>
         <a
           class="docs"
@@ -205,6 +206,104 @@
                 ><span data-ru="Открыть MP4">Open MP4</span><svg><use href="#out" /></svg
               ></a>
             </div>
+          </div>
+        </div>
+      </section>
+      <section id="tokens" class="wrap benchmark" aria-labelledby="token-title">
+        <div>
+          <p class="eyebrow" data-ru="Codex · терминал и MCP">Codex · Shell vs MCP</p>
+          <h2 id="token-title" data-ru="Когда Runfader экономит токены?">
+            When does Runfader save tokens?
+          </h2>
+          <p
+            class="token-intro"
+            data-ru="Runfader хранит лог локально и передаёт агенту короткий фрагмент с ошибкой. Если заранее знать, как выглядит ошибка, фильтр PowerShell может оказаться ещё экономнее."
+          >
+            Runfader keeps the log locally and sends the agent a short error excerpt. If you already know
+            the error format, a PowerShell filter can use even fewer tokens.
+          </p>
+        </div>
+        <noscript
+          ><a href="https://github.com/TimeOfAnarchy/runfader#runfader-vs-codex-exec_command"
+            >See all four comparisons on GitHub ↗</a
+          ></noscript
+        >
+        <div id="token-chart" hidden>
+          <div class="cases" role="group" aria-labelledby="token-title">
+            <button
+              type="button"
+              data-case="error"
+              data-counts="1585 53 64"
+              aria-pressed="true"
+              data-ru="120 строк"
+            >
+              120 lines
+            </button>
+            <button
+              type="button"
+              data-case="small"
+              data-counts="129 53 64"
+              aria-pressed="false"
+              data-ru="8 строк"
+            >
+              8 lines
+            </button>
+            <button
+              type="button"
+              data-case="short"
+              data-counts="25 36 44"
+              aria-pressed="false"
+              data-ru="Успех"
+            >
+              Pass
+            </button>
+            <button
+              type="button"
+              data-case="group"
+              data-counts="1927 52 77"
+              aria-pressed="false"
+              data-ru="9 процессов"
+            >
+              9 workers
+            </button>
+          </div>
+          <div aria-live="polite" aria-atomic="true">
+            <div class="chart-heading">
+              <h3 id="token-task"></h3>
+              <span data-ru="Токены">Tokens</span>
+            </div>
+            <div class="measure">
+              <div><code>exec_command</code> <span data-ru="весь вывод">full output</span></div>
+              <strong></strong>
+              <div class="track"><i></i></div>
+            </div>
+            <div class="measure">
+              <div><code>exec_command</code> <span data-ru="фильтр ^ERROR">filter ^ERROR</span></div>
+              <strong></strong>
+              <div class="track"><i></i></div>
+            </div>
+            <div class="measure mcp">
+              <div>Runfader MCP <code id="token-tool"></code></div>
+              <strong></strong>
+              <div class="track"><i></i></div>
+            </div>
+            <p id="token-delta"></p>
+          </div>
+        </div>
+        <div class="token-info">
+          <p
+            class="token-note"
+            data-ru="Считаем запрос и ответ. Медиана пяти запусков на тестовых данных, Runfader 0.14.0, o200k_base. Загрузка всех описаний инструментов и инструкций MCP обошлась бы ещё в 2 227 токенов."
+          >
+            Request plus result, median of five synthetic runs with Runfader 0.14.0 and o200k_base. Loading
+            all Runfader MCP tool definitions and instructions would add 2,227 tokens.
+          </p>
+          <div class="token-links">
+            <a
+              href="https://github.com/TimeOfAnarchy/runfader/blob/main/docs/reference.md#runfader-vs-codex-exec_command"
+              ><span data-ru="Как повторить замер">Reproduce the test</span><svg><use href="#out" /></svg
+            ></a>
+            <a href="token-results.json" data-ru="Все замеры (JSON)">Raw data (JSON)</a>
           </div>
         </div>
       </section>

@@ -113,6 +113,40 @@
     };
   }
 
+  const cases = document.querySelectorAll('[data-case]');
+  const measures = document.querySelectorAll('#token-chart .measure');
+  function compare(button) {
+    for (const other of cases) other.setAttribute('aria-pressed', String(other === button));
+    const scenario = button.dataset.case;
+    const counts = button.dataset.counts.split(' ').map(Number);
+    const [full, filtered, mcp] = counts;
+    const task = {
+      error: t('Failure on line 60 of 120', 'Ошибка в строке 60 из 120'),
+      small: t('Failure on line 4 of 8', 'Ошибка в строке 4 из 8'),
+      short: t('One test passed', 'Один тест пройден'),
+      group: t('Which worker failed?', 'Какой процесс упал?'),
+    };
+    by('token-task').textContent = task[scenario];
+    by('token-tool').textContent = scenario === 'group' ? 'up' : 'check';
+    measures.forEach((row, i) => {
+      row.querySelector('strong').textContent = counts[i].toLocaleString(ru ? 'ru' : 'en');
+      row.querySelector('i').style.width = `${(100 * counts[i]) / Math.max(...counts)}%`;
+    });
+    const saving = Math.round(100 * (1 - mcp / full));
+    by('token-delta').textContent =
+      scenario === 'short'
+        ? t(
+            `The shell wins on one line. Runfader uses ${mcp - full} extra tokens and returns a run ID.`,
+            `Для одной строки выгоднее обычная команда. Runfader тратит на ${mcp - full} токенов больше и возвращает ID запуска.`,
+          )
+        : t(
+            `Runfader uses ${saving}% fewer tokens than full output. The filter uses ${mcp - filtered} fewer tokens than Runfader.`,
+            `Runfader экономит ${saving}% по сравнению с полным выводом. Фильтр тратит на ${mcp - filtered} токенов меньше, чем Runfader.`,
+          );
+    by('token-chart').hidden = false;
+  }
+  for (const button of cases) button.onclick = () => compare(button);
+
   const systems = document.querySelectorAll('[data-os]');
   function select(system) {
     for (const button of systems) button.setAttribute('aria-pressed', String(button.dataset.os === system));
@@ -158,6 +192,7 @@
       t('Review a group shutdown in the terminal', 'Остановка группы в терминале'),
     );
     by('copy-note').textContent = '';
+    compare(document.querySelector('[data-case][aria-pressed="true"]'));
     demo();
   }
   by('language').onclick = () => {
