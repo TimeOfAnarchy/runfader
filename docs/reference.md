@@ -92,6 +92,14 @@ MCP returns short run records. `ps` lists the newest 20 runs by default. Use `ta
 
 The optional CLI fallback skill ships in `skills/runfader/SKILL.md` in the source tree and VSIX. Install that folder in a client's skills directory if it uses the CLI. MCP works independently of the skill.
 
+### MCP bundle
+
+If your desktop client supports binary MCP bundles, install `runfader-0.13.0.mcpb` from the [GitHub release](https://github.com/TimeOfAnarchy/runfader/releases/tag/v0.13.0). The MCP Registry name is `io.github.TimeOfAnarchy/runfader`. You can verify the download against `packages[0].fileSha256` in [server.json](../server.json).
+
+Select **Trusted project folder** when prompted. Use the same root as in VS Code to see the same runs. Ask the client to list project tasks to verify the connection. The bundle starts a local stdio server on Windows x64 or Linux x64 with glibc 2.31 or newer. It includes both executables and needs no separate runtime.
+
+Only enable Runfader in a trusted client. Tools can run programs as your user and send log excerpts to the client. The folder selects the project and its run history. It provides no sandbox. If you already connected this client through the VS Code commands, keep that connection or remove it before installing another copy.
+
 ### Waiting and diagnosing runs
 
 For startup, call `wait_for` with a run ID and exactly one condition. For example, `{"target":"RUN_ID","pattern":"^ready","cursor":0,"timeout":20}` includes retained output from startup. Omit `cursor` to watch new lines. `{"target":"RUN_ID","port":8000}` waits for a listening socket owned by the run, and `{"target":"RUN_ID","exit":true}` waits for completion. The timeout is in seconds (default 15, maximum 120). The result reports the outcome, current status and matching line or port. On a timeout or early exit it can include a short log tail. Set `tail_lines` to choose its size.
@@ -298,3 +306,10 @@ node --test "tests/*.test.cjs"
 ~~~
 
 The packaging script writes the executable, CLI archive and VSIX to `dist/`. It uses npm to obtain the pinned packaging tool and does not publish or install the extension.
+
+### Packaging a release for the MCP Registry
+
+1. Match the version in `mcpb/manifest.json` to the VS Code extension and CLI. Put the two published CLI archives and their verified `SHA256SUMS` together in a fresh directory.
+2. Run `python scripts/package-mcpb.py dist/0.13.0` with that directory. The script verifies both archives and prints the bundle's SHA-256. It refuses to overwrite an existing bundle.
+3. Check both platforms with a compatible MCP client. Update the version, release URL, icon URL and digest in `server.json`. Upload the tested bundle to the corresponding GitHub release.
+4. After the manifest is on `main`, manually run **Publish Runfader to the MCP Registry** in GitHub Actions. It verifies the public download and authenticates through GitHub OIDC. Each new registry publication needs a new version.

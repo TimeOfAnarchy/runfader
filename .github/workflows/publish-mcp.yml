@@ -1,0 +1,57 @@
+name: Publish Runfader to the MCP Registry
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-mcp
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'TimeOfAnarchy/runfader' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Verify the public release against server.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(jq -er .version server.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$version" = "$(jq -er .version mcpb/manifest.json)"
+          test "$version" = "$(jq -er .version extension/package.json)"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/runfader-$version.mcpb"
+          test "$url" = "$(jq -er '.packages[0].identifier' server.json)"
+          digest=$(jq -er '.packages[0].fileSha256' server.json)
+          [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+          curl -fsSL --retry 3 "$url" -o runfader.mcpb
+          echo "$digest  runfader.mcpb" | sha256sum --check
+          unzip -p runfader.mcpb manifest.json | jq -S . | diff -u <(jq -S . mcpb/manifest.json) -
+
+      - name: Verify the pinned publisher and validate the listing
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://github.com/modelcontextprotocol/registry/releases/download/v1.8.26
+          curl -fsSL --retry 3 "$base/mcp-publisher_linux_amd64.tar.gz" -o publisher.tar.gz
+          echo "0236fbded8db89b856ac1497158895350e29343e57d6106647ee30cd570af2e6  publisher.tar.gz" | sha256sum --check
+          tar -xzf publisher.tar.gz mcp-publisher
+          ./mcp-publisher validate server.json
+
+      - name: Publish with a short-lived GitHub identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish server.json

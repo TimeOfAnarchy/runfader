@@ -48,6 +48,8 @@ In a trusted project, choose the command for your client. If you have several fo
 
 Reopen the client in that project and approve the server if prompted. Both files contain absolute paths for this machine. Review them before committing. Connecting again after an upgrade updates the Runfader executable used by the client. [Setup details and conflict handling](docs/reference.md#agents)
 
+**For clients that install MCP bundles**, open the [Runfader MCPB file](https://github.com/TimeOfAnarchy/runfader/releases/download/v0.13.0/runfader-0.13.0.mcpb) in the client and select a trusted project folder. It includes the Windows x64 and Linux x64 executables. Skip this step if that client is already connected to the project. The server runs commands with your local permissions. [Bundle setup](docs/reference.md#mcp-bundle)
+
 Try asking your agent *“What tasks can I run here? Start the web preview and tell me which port it opens.”* The agent can look up the task, record why it's starting it, and wait for a port or a log line. If the process exits early, it can read just the last few lines.
 
 ### Manual setup

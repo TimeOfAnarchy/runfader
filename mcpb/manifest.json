@@ -1,0 +1,133 @@
+{
+  "manifest_version": "0.3",
+  "name": "runfader",
+  "display_name": "Runfader",
+  "version": "0.13.0",
+  "description": "Run local dev servers, follow logs and manage shared tasks with coding agents and VS Code.",
+  "long_description": "Use one project folder across your MCP client, the Runfader CLI and the optional VS Code extension. Discover tasks, start a development stack, wait for a port or log line, and inspect live CPU and memory. Pin a service in VS Code to protect it from agent restarts.\n\nIncludes binaries for Windows x64 and Linux x64 (glibc 2.31 or newer). Select a trusted project. Runfader can execute commands as your user and return local logs to your MCP client. The selected folder scopes process tracking and does not sandbox commands.",
+  "author": {
+    "name": "TimeOfAnarchy",
+    "url": "https://github.com/TimeOfAnarchy"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TimeOfAnarchy/runfader.git"
+  },
+  "homepage": "https://github.com/TimeOfAnarchy/runfader",
+  "documentation": "https://github.com/TimeOfAnarchy/runfader/blob/main/docs/reference.md#agents",
+  "support": "https://github.com/TimeOfAnarchy/runfader/issues",
+  "license": "MIT",
+  "icon": "icon.png",
+  "screenshots": [
+    "all-projects.png"
+  ],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/runfader",
+    "mcp_config": {
+      "command": "${__dirname}/server/runfader",
+      "args": [
+        "--project",
+        "${user_config.project}",
+        "mcp"
+      ],
+      "platform_overrides": {
+        "win32": {
+          "command": "${__dirname}/server/runfader.exe"
+        }
+      }
+    }
+  },
+  "compatibility": {
+    "platforms": [
+      "win32",
+      "linux"
+    ]
+  },
+  "user_config": {
+    "project": {
+      "type": "directory",
+      "title": "Trusted project folder",
+      "description": "Select the project root used in VS Code. Only allow commands you trust to run on this computer.",
+      "required": true
+    }
+  },
+  "tools": [
+    {
+      "name": "list_tasks",
+      "description": "Find tasks, configured services and groups."
+    },
+    {
+      "name": "run_task",
+      "description": "Launch a project task by its exact label."
+    },
+    {
+      "name": "run",
+      "description": "Run a background command with literal arguments."
+    },
+    {
+      "name": "stats",
+      "description": "Sample CPU and resident memory of managed process trees."
+    },
+    {
+      "name": "ps",
+      "description": "List project runs, owners and observed ports."
+    },
+    {
+      "name": "logs",
+      "description": "Read or search output from a specific run."
+    },
+    {
+      "name": "wait",
+      "description": "Wait for a run to finish."
+    },
+    {
+      "name": "wait_for",
+      "description": "Wait for a port, a log message or completion."
+    },
+    {
+      "name": "wait_any",
+      "description": "Watch several runs for an exit or failure."
+    },
+    {
+      "name": "stop",
+      "description": "Request shutdown of one run."
+    },
+    {
+      "name": "crossfade",
+      "description": "Start a replacement on an alternate port before draining the old service."
+    },
+    {
+      "name": "restart",
+      "description": "Restart one run with its saved environment."
+    },
+    {
+      "name": "up",
+      "description": "Start a service or group with its dependencies."
+    },
+    {
+      "name": "explain",
+      "description": "Inspect ownership, dependencies and shutdown rules."
+    },
+    {
+      "name": "doctor",
+      "description": "Check project configuration and run records."
+    },
+    {
+      "name": "health",
+      "description": "Check the configured local TCP or HTTP endpoint."
+    },
+    {
+      "name": "map",
+      "description": "View service dependencies and active runs."
+    },
+    {
+      "name": "plan",
+      "description": "Preview the startup order of a service or group."
+    },
+    {
+      "name": "down",
+      "description": "Preview or apply a group shutdown plan."
+    }
+  ]
+}
