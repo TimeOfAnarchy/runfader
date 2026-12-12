@@ -66,7 +66,12 @@ enum Action {
         argv: Vec<String>,
     },
     /// Show runs with observed TCP ports and local log URLs.
-    Ps { target: Option<String> },
+    Ps {
+        target: Option<String>,
+        /// Load only live generations, without the archived history.
+        #[arg(long, conflicts_with = "target")]
+        active_only: bool,
+    },
     /// Preview removal of older completed runs. Use --apply to remove them.
     Prune {
         #[arg(long, default_value_t = 100)]
@@ -116,7 +121,13 @@ enum Action {
         no_wait: bool,
     },
     /// Request normal shutdown for every active, unpinned agent run in this project.
-    StopAgentRuns,
+    StopAgentRuns {
+        /// Restrict shutdown to the exact public agent session ID.
+        #[arg(long)]
+        owner: Option<String>,
+    },
+    /// Cancel an outstanding restart without interrupting the current drain.
+    CancelRestart { target: String },
     /// Start a new generation using the original arguments and directory.
     Restart { target: String },
     /// Warm up a configured service on its alternate TCP port, then retire the old run.
@@ -223,12 +234,20 @@ fn execute() -> Result<()> {
         Action::Mcp => return mcp::serve(project),
         Action::Supervise { id } => return project.supervise(&id),
         Action::Location => json!(lifecycle::display_path(&project.storage)),
-        Action::Ps { target } => {
+        Action::Ps {
+            target,
+            active_only,
+        } => {
             if let Some(target) = target {
                 let run = project.resolve(&target)?;
                 endpoints::ps(&project, &[run], true, |run| project.run_details(run)).remove(0)
             } else {
-                json!(endpoints::ps(&project, &project.list()?, false, |run| {
+                let runs = if active_only {
+                    project.active_runs()?
+                } else {
+                    project.list()?
+                };
+                json!(endpoints::ps(&project, &runs, false, |run| {
                     project.run_details(run)
                 }))
             }
@@ -289,14 +308,29 @@ fn execute() -> Result<()> {
                 project.wait_for_stop(run)?
             })
         }
-        Action::StopAgentRuns => {
+        Action::CancelRestart { target } => {
+            anyhow::ensure!(!cli.agent, "only humans can cancel a pending restart");
+            project.cancel_restart(&target)?;
+            json!("Restart cancelled")
+        }
+        Action::StopAgentRuns { owner } => {
             anyhow::ensure!(!cli.agent, "only humans can stop all agent runs");
-            let requested = project.stop_agent_runs()?;
+            let (requested, skipped, cancelled) = project.stop_agent_runs(owner.as_deref())?;
             if !cli.json {
                 println!("Agent runs requested to stop: {requested}");
+                if cancelled > 0 {
+                    println!("Pending restarts cancelled: {cancelled}");
+                }
                 return Ok(());
             }
-            json!({ "requested": requested })
+            let mut result = json!({ "requested": requested });
+            if !skipped.is_empty() {
+                result["skipped"] = json!(skipped);
+            }
+            if cancelled > 0 {
+                result["cancelled_restarts"] = json!(cancelled);
+            }
+            result
         }
         Action::Restart { target } => json!(project.restart(&target, actor)?),
         Action::Crossfade { target } => json!(project.crossfade(&target, actor)?),
@@ -417,6 +451,12 @@ fn print_result(value: &Value) -> Result<()> {
         }
         if let Some(error) = value["error"].as_str() {
             eprintln!("{error}");
+        }
+        if let Some(message) = value["log_warning"]["message"].as_str() {
+            eprintln!(
+                "  Log warning  {message} ({} bytes dropped)",
+                value["log_warning"]["dropped_bytes"]
+            );
         }
     } else {
         bail!("unexpected response")

@@ -86,106 +86,288 @@ fn archives(dir: &Path) -> Result<Vec<Part>> {
         }
     }
     parts.sort_by_key(|p| p.base);
+    // A previous archive may be waiting for a Windows reader to close it.
+    // Only the newest sealed segment belongs to the logical log.
+    if parts.len() > 1 {
+        parts.drain(..parts.len() - 1);
+    }
     Ok(parts)
 }
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Warning {
+    pub message: String,
+    pub dropped_bytes: u64,
+}
+
+#[derive(Default)]
+struct Health {
+    warning: Option<Warning>,
+    next_report: Option<std::time::Instant>,
+}
+
+impl Health {
+    fn warn(&mut self, message: impl std::fmt::Display) {
+        if self.warning.is_none() {
+            eprintln!("Runfader log: {message}");
+            self.warning = Some(Warning {
+                message: message.to_string(),
+                dropped_bytes: 0,
+            });
+        }
+    }
+
+    fn report(&mut self, dir: &Path, final_update: bool) {
+        if let Some(warning) = &self.warning
+            && (final_update
+                || self
+                    .next_report
+                    .is_none_or(|t| std::time::Instant::now() >= t))
+        {
+            let _ = crate::store::publish(&dir.join("log-warning.json"), warning, false);
+            self.next_report = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        }
+    }
+}
+
+pub fn finish(pump: std::thread::JoinHandle<Result<()>>, dir: &Path) {
+    let error = match pump.join() {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => format!("reading output: {e:#}"),
+        Err(_) => "log writer stopped unexpectedly".to_string(),
+    };
+    let mut health = Health::default();
+    health.warn(error);
+    health.report(dir, true);
+}
+
+struct Writer<'a> {
+    dir: &'a Path,
+    limit: u64,
+    file: Option<File>,
+    base: u64,
+    len: u64,
+    initial: u8,
+    state: u8,
+    starts_line: bool,
+    timing: Option<File>,
+    last_time: Option<u64>,
+    missing_time: bool,
+    missing_ansi: bool,
+    // At most one extra archive may be waiting for a viewer to release it.
+    archives: std::collections::VecDeque<(PathBuf, u64)>,
+    health: Health,
+}
+
+impl Writer<'_> {
+    fn retire(&mut self) -> Result<()> {
+        while self.archives.len() > 1 {
+            let (path, base) = self.archives.front().unwrap();
+            for file in [
+                self.dir.join(format!("ansi-{base}.idx")),
+                ingestion_index(self.dir, *base),
+                path.clone(),
+            ] {
+                if file != *path && !file.is_file() {
+                    continue;
+                }
+                if let Err(e) = fs::remove_file(&file)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e).with_context(|| format!("retiring {}", file.display()));
+                }
+            }
+            self.archives.pop_front();
+        }
+        Ok(())
+    }
+
+    fn rotate(&mut self) -> Result<()> {
+        let lock = lock_file(&self.dir.join("log.lock"))?;
+        lock.lock()?;
+        self.retire()?;
+        let active = self.dir.join("output.log");
+        let dest = self.dir.join(format!(
+            "segment-{}-{}-{}.log",
+            self.base, self.initial, self.state
+        ));
+        match fs::rename(&active, &dest) {
+            Ok(()) => self.file = None,
+            #[cfg(windows)]
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 5)) => {
+                let pending = dest.with_extension("log.pending");
+                fs::copy(&active, &pending)?;
+                OpenOptions::new()
+                    .write(true)
+                    .open(&active)?
+                    .set_len(0)
+                    .context("truncating current log")?;
+                if let Err(e) = fs::rename(&pending, &dest) {
+                    // The pending file still holds the full segment.
+                    self.file = None;
+                    self.archives.push_back((pending, self.base));
+                    self.reset_segment();
+                    return Err(e.into());
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.archives.push_back((dest, self.base));
+        self.reset_segment();
+        if let Err(e) = self.retire() {
+            self.health.warn(format!("{e:#}"));
+        }
+        self.open()?;
+        Ok(())
+    }
+
+    fn reset_segment(&mut self) {
+        self.base += self.len;
+        self.len = 0;
+        self.initial = self.state;
+        self.timing = None;
+        self.last_time = None;
+        self.missing_time = false;
+        self.missing_ansi = false;
+    }
+
+    fn open(&mut self) -> std::io::Result<()> {
+        if let Some((path, _)) = self.archives.back_mut()
+            && path.extension().is_some_and(|ext| ext == "pending")
+        {
+            let dest = path.with_extension("");
+            fs::rename(&*path, &dest)?;
+            *path = dest;
+        }
+        if self.file.is_none() {
+            self.file = Some(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(self.dir.join("output.log"))?,
+            );
+        }
+        Ok(())
+    }
+
+    fn timestamp(&mut self, ingested: u64) -> std::io::Result<()> {
+        if self.timing.is_none() {
+            let mut index = File::create(ingestion_index(self.dir, self.base))?;
+            index.write_all(&[u8::from(self.starts_line)])?;
+            self.timing = Some(index);
+        }
+        let mut entry = [0; 12];
+        entry[..4].copy_from_slice(&(self.len as u32).to_le_bytes());
+        entry[4..].copy_from_slice(&ingested.to_le_bytes());
+        self.timing.as_mut().unwrap().write_all(&entry)?;
+        self.last_time = Some(ingested);
+        Ok(())
+    }
+
+    fn append(&mut self, data: &[u8], ingested: u64) -> Result<usize> {
+        if self.len == self.limit {
+            self.rotate()?;
+        }
+        self.open()?;
+        let count = data
+            .len()
+            .min((self.limit - self.len).min(STRIDE - self.len % STRIDE) as usize);
+        if !self.missing_time
+            && self.last_time != Some(ingested)
+            && let Err(e) = self.timestamp(ingested)
+        {
+            self.missing_time = true;
+            if self.timing.take().is_some() {
+                let _ = fs::remove_file(ingestion_index(self.dir, self.base));
+            }
+            self.health
+                .warn(format!("timestamp index unavailable: {e}"));
+        }
+        let n = self.file.as_mut().unwrap().write(&data[..count])?;
+        ensure!(n > 0, "could not append output");
+        for &b in &data[..n] {
+            visible(&mut self.state, b);
+        }
+        self.len += n as u64;
+        self.starts_line = data[n - 1] == b'\n';
+        if self.len.is_multiple_of(STRIDE)
+            && !self.missing_ansi
+            && let Err(e) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join(format!("ansi-{}.idx", self.base)))
+                .and_then(|mut file| file.write_all(&[self.state]))
+        {
+            self.missing_ansi = true;
+            self.health.warn(format!("ANSI index unavailable: {e}"));
+        }
+        Ok(n)
+    }
+}
+
 pub fn pump(mut pipe: std::io::PipeReader, dir: &Path) -> Result<()> {
+    use std::time::{Duration, Instant};
     let limit = std::env::var("RUNFADER_LOG_SEGMENT_BYTES")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_SEGMENT)
         .clamp(4096, 64 * 1024 * 1024);
-    let active = dir.join("output.log");
-    let mut file = OpenOptions::new().append(true).open(&active)?;
-    let (mut base, mut len, mut initial, mut state) = (0, 0, NORMAL, NORMAL);
-    let mut previous = None;
-    let mut starts_line = true;
-    let mut timing = None;
-    let mut last_time = None;
-    let lock = lock_file(&dir.join("log.lock"))?;
+    let mut sink = Writer {
+        dir,
+        limit,
+        file: None,
+        base: 0,
+        len: 0,
+        initial: NORMAL,
+        state: NORMAL,
+        starts_line: true,
+        timing: None,
+        last_time: None,
+        missing_time: false,
+        missing_ansi: false,
+        archives: Default::default(),
+        health: Default::default(),
+    };
     let mut buf = [0; 16384];
+    let mut retry = Instant::now();
+    let mut skipped = 0u64;
+    let mut marker = Vec::new();
     loop {
-        let n = pipe.read(&mut buf)?;
+        let n = match pipe.read(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if n == 0 {
             break;
         }
-        let ingested = now();
         let mut data = &buf[..n];
-        while !data.is_empty() {
-            if len == limit {
-                lock.lock()?;
-                let dest = dir.join(format!("segment-{base}-{initial}-{state}.log"));
-                match fs::rename(&active, &dest) {
-                    Ok(()) => {
-                        file = OpenOptions::new()
-                            .create_new(true)
-                            .append(true)
-                            .open(&active)?
-                    }
-                    #[cfg(windows)]
-                    Err(e) if matches!(e.raw_os_error(), Some(32 | 5)) => {
-                        let pending = dest.with_extension("log.pending");
-                        fs::copy(&active, &pending)?;
-                        OpenOptions::new()
-                            .write(true)
-                            .open(&active)?
-                            .set_len(0)
-                            .context("truncating current log")?;
-                        fs::rename(pending, &dest)?;
-                    }
-                    Err(e) => return Err(e.into()),
+        let ingested = now();
+        // Never block a child on a failed disk or allocate an unbounded queue.
+        while !data.is_empty() && Instant::now() >= retry {
+            if skipped > 0 && marker.is_empty() {
+                marker = format!("\n[Runfader: skipped {skipped} bytes during log failure]\n")
+                    .into_bytes();
+                skipped = 0;
+            }
+            let writing_marker = !marker.is_empty();
+            match sink.append(if writing_marker { &marker } else { data }, ingested) {
+                Ok(n) if writing_marker => {
+                    marker.drain(..n);
                 }
-                if let Some((old, old_base)) = previous.replace((dest, base)) {
-                    fs::remove_file(old)?;
-                    for index in [
-                        dir.join(format!("ansi-{old_base}.idx")),
-                        ingestion_index(dir, old_base),
-                    ] {
-                        if index.exists() {
-                            fs::remove_file(index)?;
-                        }
-                    }
+                Ok(n) => data = &data[n..],
+                Err(e) => {
+                    sink.health.warn(format!("unable to store output: {e:#}"));
+                    retry = Instant::now() + Duration::from_millis(250);
                 }
-                lock.unlock()?;
-                base += len;
-                len = 0;
-                initial = state;
-                timing = None;
-                last_time = None;
             }
-            let count = data
-                .len()
-                .min((limit - len).min(STRIDE - len % STRIDE) as usize);
-            let (chunk, rest) = data.split_at(count);
-            if last_time != Some(ingested) {
-                if timing.is_none() {
-                    let mut index = File::create(ingestion_index(dir, base))?;
-                    index.write_all(&[u8::from(starts_line)])?;
-                    timing = Some(index);
-                }
-                // Publish time before its bytes. A reader's raw length limits
-                // which records it can use, even if a write is in progress.
-                let mut entry = [0; 12];
-                entry[..4].copy_from_slice(&(len as u32).to_le_bytes());
-                entry[4..].copy_from_slice(&ingested.to_le_bytes());
-                timing.as_mut().unwrap().write_all(&entry)?;
-                last_time = Some(ingested);
-            }
-            file.write_all(chunk)?;
-            for &b in chunk {
-                visible(&mut state, b);
-            }
-            len += count as u64;
-            starts_line = chunk.ends_with(b"\n");
-            if len.is_multiple_of(STRIDE) {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(dir.join(format!("ansi-{base}.idx")))?
-                    .write_all(&[state])?;
-            }
-            data = rest;
         }
+        if !data.is_empty() {
+            skipped += data.len() as u64;
+            sink.health.warning.as_mut().unwrap().dropped_bytes += data.len() as u64;
+        }
+        sink.health.report(dir, false);
     }
+    let _ = sink.retire();
+    sink.health.report(dir, true);
     Ok(())
 }
 fn trim_incomplete(bytes: &mut Vec<u8>) {
@@ -327,12 +509,11 @@ impl<'a> Snapshot<'a> {
         let mut clocks = Vec::new();
         for part in &self.parts {
             let offset = cursor.saturating_sub(part.base);
-            if offset < part.len {
-                match File::open(ingestion_index(self.dir, part.base)) {
-                    Ok(file) => clocks.push(SegmentClock::new(file, part.base, part.len, offset)?),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
+            if offset < part.len
+                && let Ok(file) = File::open(ingestion_index(self.dir, part.base))
+                && let Ok(clock) = SegmentClock::new(file, part.base, part.len, offset)
+            {
+                clocks.push(clock);
             }
         }
         Ok(IngestionClock { clocks })

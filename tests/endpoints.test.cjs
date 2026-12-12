@@ -180,14 +180,16 @@ test('an external listener appearing after launch cannot satisfy declared servic
     api: { argv, ports: [port], ready_tcp: port },
   } }));
   const outcome = call('up', 'api').then(() => 'ready', err => err.message);
-  // Observe the actual health probe before letting the service exit.
-  const external = net.createServer(socket => { socket.end(); });
+  // A declared port must be verified before sending any probe to a server.
+  let probes = 0;
+  const external = net.createServer(socket => { probes++; socket.end(); });
   try {
     for (let i = 0; i < 100 && !await fs.stat(path.join(root, 'started')).catch(() => false); i++) await pause(25);
     await fs.access(path.join(root, 'started'));
-    const connection = once(external, 'connection', { signal: AbortSignal.timeout(4000) });
     external.listen(port, '127.0.0.1');
-    await connection;
+    await once(external, 'listening');
+    await pause(500);
+    assert.equal(probes, 0);
     await fs.writeFile(path.join(root, 'finish'), '');
     assert.match(await outcome, /exited before readiness/);
   } finally {

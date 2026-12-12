@@ -183,6 +183,9 @@ fn brief(run: &Run) -> Value {
     if let Some(err) = &run.error {
         row["error"] = json!(err.chars().take(240).collect::<String>());
     }
+    if let Some(warning) = &run.log_warning {
+        row["log_warning"] = json!(warning);
+    }
     row
 }
 
@@ -323,13 +326,12 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
                 );
                 let offset = usize::try_from(num("offset")?.unwrap_or(0))?;
                 let active = flag("active_only")?.unwrap_or(false);
-                let rows: Vec<_> = project
-                    .list()?
-                    .into_iter()
-                    .filter(|r| !active || r.active())
-                    .skip(offset)
-                    .take(limit as usize)
-                    .collect();
+                let runs = if active {
+                    project.active_runs()?
+                } else {
+                    project.list()?
+                };
+                let rows: Vec<_> = runs.into_iter().skip(offset).take(limit as usize).collect();
                 json!(crate::endpoints::ps(project, &rows, false, present))
             }
         }
@@ -526,6 +528,9 @@ pub fn serve(mut project: Project) -> Result<()> {
         };
         respond(&response)?;
     }
+    project
+        .disconnected
+        .store(true, std::sync::atomic::Ordering::Release);
     drop(session);
     for (_, worker) in workers {
         worker

@@ -1,4 +1,4 @@
-use crate::store::{Actor, Run, json_read, now, write_json};
+use crate::store::{Actor, Run, json_read, now, publish};
 use anyhow::{Context, Result, ensure};
 use process_wrap::std::{ChildWrapper, CommandWrap};
 use serde::{Deserialize, Serialize};
@@ -121,8 +121,11 @@ impl StopContext<'_> {
         } else {
             self.dir.join("stop.json")
         };
-        run.stopped_by = Some(json_read(&request)?);
-        write_json(&state, run)?;
+        // The atomic request marker is already visible to readers. A busy
+        // state file must never change escalation policy or delay delivery.
+        run.stopped_by = json_read(&request).map_err(|e| eprintln!("{e:#}")).ok();
+        let mut retry = publish(&state, run, false).is_err();
+        let mut next_retry = Instant::now() + Duration::from_millis(500);
 
         if !force.exists() && !matches!(policy.force_after_ms, Deadline::Millis(0)) {
             if let Some(argv) = &policy.argv {
@@ -140,11 +143,15 @@ impl StopContext<'_> {
                 }
             }
             if run.error.is_some() {
-                write_json(&state, run)?;
+                retry = publish(&state, run, false).is_err();
             }
         }
         let mut forced = false;
         loop {
+            if retry && Instant::now() >= next_retry {
+                retry = publish(&state, run, false).is_err();
+                next_retry = Instant::now() + Duration::from_secs(1);
+            }
             if let Some(h) = &mut helper
                 && !helper_done
                 && let Some(s) = h.inner_mut().try_wait()?
@@ -152,7 +159,7 @@ impl StopContext<'_> {
                 helper_done = true;
                 if !s.success() && !forced {
                     run.error = Some(format!("Shutdown command exited with {s}"));
-                    write_json(&state, run)?;
+                    retry = publish(&state, run, false).is_err();
                 }
             }
             if let Some(status) = child.inner_mut().try_wait()? {
@@ -168,7 +175,9 @@ impl StopContext<'_> {
             let overdue = matches!(policy.force_after_ms, Deadline::Millis(ms) if start.elapsed() >= Duration::from_millis(ms));
             if !forced && (force.is_file() || overdue) {
                 if force.is_file() {
-                    run.stopped_by = Some(json_read::<Actor>(&force)?);
+                    run.stopped_by = json_read::<Actor>(&force)
+                        .map_err(|e| eprintln!("{e:#}"))
+                        .ok();
                 }
                 #[cfg(windows)]
                 if let Some(h) = &mut helper {

@@ -43,6 +43,8 @@ function activate(context) {
   const changed = new vscode.EventEmitter();
   const watched = new Map();
   const cache = new Map();
+  const warnings = new Map();
+  const retryFolders = new Set();
   const channel = vscode.window.createOutputChannel('Runfader');
   const colors = colorLog();
   const status = runStatus(vscode, ui, (item) => showLog(item, { follow: false }), reportError);
@@ -51,7 +53,7 @@ function activate(context) {
       (folder) => folder.uri.scheme === 'file',
     );
   let refreshTimer;
-  let loadSequence = 0;
+  let loading, queued = false, probing = false;
   let logSession;
   let closed = false;
 
@@ -91,6 +93,7 @@ function activate(context) {
           windowsHide: true,
           encoding: 'utf8',
           maxBuffer: 16 * 1024 * 1024,
+          timeout: ['location', 'graph', 'ps'].includes(args[0]) ? 10000 : 0,
         },
         (err, stdout, stderr) => {
           if (err) {
@@ -99,7 +102,13 @@ function activate(context) {
             return;
           }
           try {
-            resolve(JSON.parse(stdout));
+            const result = JSON.parse(stdout);
+            if (args[0] === 'ps' && args.length === 1) {
+              const id = folder.uri.toString();
+              if (stderr.trim()) warnings.set(id, stderr.trim());
+              else warnings.delete(id);
+            }
+            resolve(result);
           } catch (e) {
             reject(e);
           }
@@ -134,7 +143,8 @@ function activate(context) {
         if (sources.get(id) === source) sources.delete(id);
       });
     }
-    await Promise.all(sources.values());
+    for (const result of await Promise.allSettled(sources.values()))
+      if (result.status === 'rejected') reportError(result.reason);
   }
 
   function schedule() {
@@ -153,21 +163,57 @@ function activate(context) {
     );
   }
 
-  async function refresh() {
-    const seq = ++loadSequence;
+  function refresh() {
+    if (closed) return Promise.resolve();
+    if (loading) {
+      queued = true;
+      return loading;
+    }
+    loading = (async () => {
+      do {
+        queued = false;
+        await readSnapshots();
+      } while (!closed && queued);
+    })().finally(() => { loading = undefined; });
+    return loading;
+  }
+
+  // Releasing live.lock on a supervisor crash does not generate a state
+  // notification. Check just active IDs, even when their logs are silent.
+  async function probeActive() {
+    if (closed || loading || probing) return;
+    probing = true;
+    const key = runs => JSON.stringify(runs.filter(r => isLive(r.status))
+      .map(r => [r.id, r.status, r.pid, r.pinned, r.name, r.owner, r.actor]));
+    try {
+      await Promise.all(workspaces().map(async folder => {
+        const id = folder.uri.toString();
+        const prior = cache.get(id);
+        if (!watched.has(id) || !prior || retryFolders.has(id)) return schedule();
+        if (!prior.some(r => isLive(r.status))) return;
+        try {
+          if (key(await cli(folder, 'ps', '--active-only')) !== key(prior)) schedule();
+        } catch { schedule(); }
+      }));
+    } finally { probing = false; }
+  }
+
+  async function readSnapshots() {
     const folders = workspaces();
     for (const [id, watcher] of watched) {
       if (!folders.some((f) => f.uri.toString() === id)) {
         watcher.close();
         watched.delete(id);
+        warnings.delete(id);
+        retryFolders.delete(id);
       }
     }
-    const snapshots = await Promise.all(
+    const results = await Promise.allSettled(
       folders.map(async (folder) => {
         const id = folder.uri.toString();
         if (!watched.has(id)) {
           const location = await cli(folder, 'location');
-          if (!closed && seq === loadSequence && !watched.has(id)) {
+          if (!closed && !watched.has(id)) {
             const watcher = fs.watch(
               location,
               { recursive: true },
@@ -177,13 +223,14 @@ function activate(context) {
                 if (
                   !file ||
                   (event === 'rename' && file === base && base.startsWith('r-')) ||
-                  ['state.json', 'stop.json', 'force.json', 'handoff.json', 'pinned', 'groups.json'].includes(base)
+                  ['state.json', 'final.json', 'stop.json', 'force.json', 'handoff.json', 'pinned',
+                    'groups.json', 'log-warning.json', 'adopted.json', 'restart.json'].includes(base)
                 )
                   schedule();
                 if (
                   logSession?.folder.uri.toString() === id &&
                   (!file ||
-                    (['output.log', 'state.json'].includes(base) &&
+                    (['output.log', 'state.json', 'final.json'].includes(base) &&
                       path.basename(path.dirname(file)) === logSession.id))
                 ) {
                   queueLog(logSession);
@@ -193,7 +240,8 @@ function activate(context) {
             watcher.on('error', (error) => {
               watcher.close();
               watched.delete(id);
-              reportError(error);
+              warnings.set(id, error.message);
+              schedule();
             });
             watched.set(id, watcher);
           }
@@ -201,7 +249,19 @@ function activate(context) {
         return [folder, await cli(folder, 'ps')];
       }),
     );
-    if (closed || seq !== loadSequence) return;
+    if (closed) return;
+    const snapshots = results.map((result, index) => {
+      const folder = folders[index], id = folder.uri.toString();
+      if (result.status === 'fulfilled') {
+        retryFolders.delete(id);
+        return result.value;
+      }
+      retryFolders.add(id);
+      const error = result.reason;
+      warnings.set(id, ui('Refresh failed. ', 'Ошибка обновления. ') +
+        String(error.stderr || error.message || error).trim());
+      return [folder, cache.get(id) || []];
+    });
     status.update(snapshots, cache);
     cache.clear();
     for (const [folder, runs] of snapshots) cache.set(folder.uri.toString(), runs);
@@ -225,6 +285,10 @@ function activate(context) {
     const live = runs.filter((r) => isLive(r.status));
     const ended = runs.filter((r) => !isLive(r.status));
     return [
+      ...(warnings.has(folder.uri.toString()) ? [{
+        kind: 'warning', folder, label: ui('Incomplete process list', 'Неполный список процессов'),
+        detail: warnings.get(folder.uri.toString()),
+      }] : []),
       {
         kind: 'shortcut',
         folder,
@@ -265,6 +329,13 @@ function activate(context) {
     },
     getTreeItem(item) {
       const { Expanded, Collapsed, None } = vscode.TreeItemCollapsibleState;
+      if (item.kind === 'warning') {
+        const row = new vscode.TreeItem(item.label, None);
+        row.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('list.warningForeground'));
+        row.tooltip = item.detail;
+        row.command = { command: 'runfader.refresh', title: ui('Retry', 'Обновить') };
+        return row;
+      }
       if (item.kind === 'shortcut') {
         const row = new vscode.TreeItem(item.label, None);
         row.iconPath = new vscode.ThemeIcon(item.icon);
@@ -323,6 +394,7 @@ function activate(context) {
         r.ended_ms != null && ui('Ended ', 'Завершён ') + new Date(r.ended_ms).toLocaleString(),
         exit,
         r.error,
+        r.log_warning && ui('Log warning · ', 'Проблема журнала · ') + r.log_warning.message,
         r.lease_history_error && ui('Lease history unavailable · ', 'История аренды недоступна · ') + r.lease_history_error,
         ...(r.lease_history || []).map(e => [
           ui('Lease override', 'Вмешательство агента'),
@@ -551,12 +623,16 @@ function activate(context) {
       return vscode.commands.executeCommand('runfader.run', folder);
     if (item) return launchTask(folder, item.entry);
   }
-  async function stopAgentRuns(folder) {
-    const { requested } = await cli(folder, 'stop-agent-runs');
+  async function stopAgentRuns(folder, owner) {
+    const { requested, skipped, cancelled_restarts: cancelled } = await cli(folder, 'stop-agent-runs',
+      ...(owner ? ['--owner', owner] : []));
     const message = requested
       ? ui(`Agent runs requested to stop: ${requested}`, `Остановка запрошена для задач агентов: ${requested}`)
       : ui('No unpinned agent runs to stop', 'Нет незакреплённых задач агентов для остановки');
-    vscode.window.setStatusBarMessage(`Runfader · ${folder.name} · ${message}`, 5000);
+    const extra = cancelled ? ui(` · Cancelled restarts: ${cancelled}`, ` · Отменено перезапусков: ${cancelled}`) : '';
+    vscode.window.setStatusBarMessage(`Runfader · ${folder.name} · ${message}${extra}`, 5000);
+    if (skipped?.length) vscode.window.showWarningMessage(ui(
+      `Skipped ${skipped.length} unreadable runs in ${folder.name}`, `Не удалось прочитать ${skipped.length} запусков в ${folder.name}`));
     await refresh();
   }
   register('stopAgentRuns', async () => {
@@ -676,7 +752,9 @@ function activate(context) {
     );
     vscode.window.showInformationMessage('Runfader MCP configuration copied.');
   });
+  const healthTimer = setInterval(() => probeActive().catch(reportError), 2400);
   context.subscriptions.push(
+    vscode.window.onDidChangeWindowState(state => { if (state.focused) schedule(); }),
     view,
     changed,
     channel,
@@ -689,6 +767,7 @@ function activate(context) {
     {
       dispose() {
         closed = true;
+        clearInterval(healthTimer);
         for (const source of sources.values())
           source.then(
             (s) => s.dispose(),

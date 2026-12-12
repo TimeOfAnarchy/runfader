@@ -64,7 +64,8 @@ pub fn snapshot(project: &Project) -> Result<Value> {
     let map: Decoration = config(project, "runfader.map.json")?.unwrap_or_default();
     aliases(Some(&map.nodes), |id| manifest.services.contains_key(id))?;
     let order = dependencies(&manifest, manifest.services.keys().map(String::as_str))?;
-    let runs = project.list()?;
+    let inventory = project.inventory()?;
+    let runs = inventory.runs;
     let claimed: BTreeSet<_> = groups(project)?.into_iter().collect();
     let mut latest = BTreeMap::new();
     for run in &runs {
@@ -168,5 +169,9 @@ pub fn snapshot(project: &Project) -> Result<Value> {
             .filter(|r| r.active() && !attached.contains(&r.id))
             .map(standalone),
     );
-    Ok(json!({"nodes":nodes,"edges":edges}))
+    let mut result = json!({"nodes":nodes,"edges":edges});
+    if !inventory.issues.is_empty() {
+        result["warnings"] = json!(inventory.issues);
+    }
+    Ok(result)
 }

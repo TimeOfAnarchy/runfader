@@ -71,3 +71,13 @@ test('successful explicit restart also clears a failed anonymous run', () => {
   refresh([backend, [{ ...run('b', 'exited', null), previous: failed.id }, failed]]);
   assert.equal(item.visible, false);
 });
+
+test('losing a silent supervisor counts and notifies once', () => {
+  const { item, messages, refresh } = monitor();
+  refresh([backend, [run('a', 'running')]]);
+  refresh([backend, [run('a', 'lost')]]);
+  refresh([backend, [run('a', 'lost')]]);
+  assert.equal(item.text, '$(play) 0 · $(error) 1');
+  assert.equal(messages.length, 1);
+  assert.match(messages[0].message, /Supervisor lost/);
+});

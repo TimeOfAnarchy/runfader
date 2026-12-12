@@ -1146,3 +1146,42 @@ test('history preview and apply keep live, pinned and recorded group runs', asyn
   );
   await assert.rejects(call('logs', 'one'), /no run named/);
 });
+
+test(
+  'MCP disconnect cancels a successor while the old worker is draining',
+  { timeout: 14000 },
+  async (t) => {
+    const f = await fixture(t),
+      agent = mcp(t, f);
+    await agent.init();
+    await fs.writeFile(
+      path.join(f.root, 'runfader.json'),
+      JSON.stringify({
+        services: {
+          worker: {
+            argv: idle,
+            shutdown: {
+              argv: [process.execPath, '-e', 'console.log("draining")'],
+              force_after_ms: 'never',
+            },
+          },
+        },
+      }),
+    );
+    const [worker] = await agent.tool('up', { service: 'worker', stop_with_session: true });
+    const request = agent.tool('restart', { target: worker.id }).then(
+      () => null,
+      (e) => e,
+    );
+    await output(f.call, worker.id, /draining/);
+    const closed = agent.close();
+    assert.match((await request)?.message || '', /cancelled/);
+    await closed;
+    assert.equal((await f.call('ps', worker.id)).status, 'stopping');
+    await f.call('stop', worker.id, '--force');
+    assert.deepEqual(
+      (await f.call('ps')).map((r) => r.id),
+      [worker.id],
+    );
+  },
+);

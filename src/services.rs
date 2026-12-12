@@ -36,12 +36,14 @@ struct Service {
     ports: Ports,
     shutdown: Option<Shutdown>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Claim {
     id: String,
     owned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service: Option<String>,
 }
 type Claims = BTreeMap<String, Vec<Claim>>;
 pub(crate) fn protected(project: &Project) -> Result<BTreeSet<String>> {
@@ -54,6 +56,63 @@ pub(crate) fn protected(project: &Project) -> Result<BTreeSet<String>> {
 
 pub fn groups(project: &Project) -> Result<Vec<String>> {
     Ok(claims(project)?.into_keys().collect())
+}
+
+pub fn preflight_restart(project: &Project, old: &str) -> Result<()> {
+    let groups = claims(project)?;
+    if groups.values().flatten().any(|c| c.id == old) {
+        // Detect a denied replacement while the existing generation is still serving.
+        write_json(&project.storage.join("groups.json"), &groups)?;
+    }
+    Ok(())
+}
+
+// Up can reuse a worker while recreating its database. Membership must follow
+// the launch plan, not the order in which generations happened to be created.
+pub fn attach(
+    project: &Project,
+    name: &str,
+    order: &[String],
+    run: &Run,
+    created: bool,
+) -> Result<()> {
+    let mut groups = claims(project)?;
+    let owned = created || groups.values().flatten().any(|c| c.id == run.id && c.owned);
+    let current = groups.entry(name.to_owned()).or_default();
+    let mut updated = Vec::with_capacity(current.len() + 1);
+    for mut claim in current.iter().cloned() {
+        if claim.id == run.id {
+            continue;
+        }
+        if claim.service.is_none() || claim.service == run.name {
+            let old = project.resolve(&claim.id)?;
+            if old.name == run.name && !old.active() && old.status != "lost" {
+                continue;
+            }
+            claim.service = old.name;
+        }
+        updated.push(claim);
+    }
+    updated.push(Claim {
+        id: run.id.clone(),
+        owned,
+        family: run.crossfade.as_ref().map(|s| s.family.clone()),
+        service: run.name.clone(),
+    });
+    // Keep members removed from the manifest reachable until explicit down.
+    let rank: BTreeMap<_, _> = order.iter().enumerate().map(|(i, k)| (k, i)).collect();
+    updated.sort_by_key(|c| {
+        c.service
+            .as_ref()
+            .and_then(|s| rank.get(s))
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    if updated != *current {
+        *current = updated;
+        write_json(&project.storage.join("groups.json"), &groups)?;
+    }
+    Ok(())
 }
 
 // Called while holding the project lock. A restart transfers the original
@@ -93,7 +152,8 @@ fn read_manifest(project: &Project) -> Result<Manifest> {
 fn claims(project: &Project) -> Result<Claims> {
     match fs::read(project.storage.join("groups.json")) {
         Ok(bytes) => {
-            let mut groups: Claims = serde_json::from_slice(&bytes)?;
+            let mut groups: Claims =
+                serde_json::from_slice(&bytes).context("parsing groups.json")?;
             for claim in groups.values_mut().flatten() {
                 if let Some(family) = &claim.family
                     && let Some(route) = crate::crossfade::route(project, family)?
@@ -176,6 +236,10 @@ fn group_guard(project: &Project, name: &str, starting: bool) -> Result<fs::File
 }
 fn validate_service(name: &str, task: &Service) -> Result<()> {
     check_name(name)?;
+    ensure!(
+        task.ready_tcp != Some(0),
+        "{name}: ready_tcp must be nonzero"
+    );
     if let Some(other) = task.crossfade_port {
         let primary = task
             .ready_tcp
@@ -309,41 +373,33 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
         }
         port_claims::acquire(project, &pending, false)?;
     }
-    let mut groups = claims(project)?;
+    claims(project)?;
     let mut result: Vec<Run> = Vec::new();
     let mut launch = project.clone();
     launch.lifetime.set_group(name);
-    for key in order {
-        let service = &manifest.services[&key];
+    for key in &order {
+        let service = &manifest.services[key];
         if service.argv.is_empty() {
             continue;
         }
         let dir = project.root.join(&service.cwd).canonicalize()?;
-        let before = project.named(&key)?.filter(Run::active);
-        (launch.crossfade_slot, launch.ports) = slot_ports(&key, service, before.as_ref())?;
+        let before = project.named(key)?.filter(Run::active);
+        (launch.crossfade_slot, launch.ports) = slot_ports(key, service, before.as_ref())?;
         let mut run = launch.start_locked(
-            Some(key),
+            Some(key.clone()),
             service.argv.clone(),
             dir,
             actor,
-            None,
-            Some(service.shutdown.clone().unwrap_or_default()),
+            crate::store::Start {
+                previous: None,
+                policy: Some(service.shutdown.clone().unwrap_or_default()),
+                group: Some((name, &order)),
+            },
         )?;
         let created = before.as_ref().is_none_or(|r| r.id != run.id);
         // Opening an existing leaf from the catalog must not acquire a group claim.
-        if (created || !leaf_task)
-            && !groups
-                .get(name)
-                .is_some_and(|g| g.iter().any(|c| c.id == run.id))
-        {
-            let owned = created || groups.values().flatten().any(|c| c.id == run.id && c.owned);
-            let group = groups.entry(name.to_owned()).or_default();
-            group.push(Claim {
-                id: run.id.clone(),
-                owned,
-                family: run.crossfade.as_ref().map(|s| s.family.clone()),
-            });
-            write_json(&project.storage.join("groups.json"), &groups)?;
+        if !created && !leaf_task {
+            attach(project, name, &order, &run, false)?;
         }
         if let Some(port) = run
             .crossfade
@@ -369,6 +425,28 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
                 );
                 thread::sleep(Duration::from_millis(100));
             }
+            // Earlier services can close a socket without exiting while we wait.
+            for prior in &result {
+                let id = prior.name.as_deref().context("missing service name")?;
+                if let Some(port) = prior
+                    .crossfade
+                    .as_ref()
+                    .map(|s| s.port.get())
+                    .or(manifest.services[id].ready_tcp)
+                {
+                    let verify = cfg!(any(windows, target_os = "linux"))
+                        && prior.reserved_ports.iter().any(|p| p.get() == port);
+                    ensure!(
+                        tcp_ready(
+                            project,
+                            prior,
+                            SocketAddr::from(([127, 0, 0, 1], port)),
+                            verify
+                        ),
+                        "{id} lost readiness on TCP port {port} while starting {name}"
+                    );
+                }
+            }
             guard = project.exclusive()?;
             // Another client could stop, replace or claim a dependency during the probe.
             for member in result.iter_mut().chain([&mut run]) {
@@ -383,7 +461,6 @@ fn start(project: &Project, name: &str, actor: Actor, reuse_leaf: bool) -> Resul
                 project.check_available(&current)?;
                 *member = current;
             }
-            groups = claims(project)?;
         } else {
             ensure!(
                 run.status != "failed",
@@ -437,48 +514,64 @@ pub(crate) fn tcp_ready(
     address: SocketAddr,
     verify_owner: bool,
 ) -> bool {
-    TcpStream::connect_timeout(&address, Duration::from_millis(150)).is_ok()
-        && (!verify_owner
-            || crate::endpoints::owns_port(project, run, address.port(), run.crossfade.is_some()))
+    // Avoid probing an unrelated server. Finding the same port on another
+    // address (e.g. ::1) is insufficient when a foreign listener is present.
+    (!verify_owner || crate::endpoints::owns_port(project, run, address.port(), true))
+        && TcpStream::connect_timeout(&address, Duration::from_millis(150)).is_ok()
 }
+fn shared(groups: &Claims, name: &str, id: &str) -> bool {
+    groups
+        .iter()
+        .any(|(other, cs)| other != name && cs.iter().any(|c| c.id == id))
+}
+
 pub fn down(project: &Project, name: &str, actor: Actor) -> Result<Vec<Run>> {
-    let guard = project.exclusive()?;
+    use crate::lease::Control;
+    let mut guard = project.exclusive()?;
     let _group_guard = group_guard(project, name, false)?;
     let mut groups = claims(project)?;
     let group = groups
         .get(name)
-        .cloned()
         .with_context(|| format!("no recorded up for {name}"))?;
-    let mut targets = Vec::new();
+    let mut reserved = BTreeMap::new();
+    // Preflight all exclusive members before sending the first request.
     for claim in group.iter().rev() {
-        let shared = groups
-            .iter()
-            .any(|(other, cs)| other != name && cs.iter().any(|c| c.id == claim.id));
-        if claim.owned && !shared {
-            let run = project.resolve(&claim.id)?;
+        let run = project.resolve(&claim.id)?;
+        if claim.owned && !shared(&groups, name, &claim.id) {
             let transition = project.transition_guard(&run)?;
             if run.active() || run.status == "lost" {
-                project.authorize(&run, actor, crate::lease::Control::Down)?;
-                targets.push((run, transition));
+                project.authorize(&run, actor, Control::Down)?;
+                reserved.insert(run.id, transition);
             }
         }
     }
-    // Relinquish shared claims before unlocking, so concurrent group shutdowns
-    // can correctly determine who still owns a dependency.
-    groups
-        .get_mut(name)
-        .unwrap()
-        .retain(|c| targets.iter().any(|(r, _)| r.id == c.id));
-    write_json(&project.storage.join("groups.json"), &groups)?;
-    drop(guard);
     let mut stopped = Vec::new();
-    for (run, _) in &targets {
-        let pending = project.stop(&run.id, actor, crate::lease::Control::Down)?;
-        stopped.push(project.wait_for_stop(pending)?);
+    // Consume receipts only *after* their dependents have drained. Concurrent
+    // downs serialize the last-owner decision without waiting under project.lock.
+    while let Some(claim) = groups.get(name).and_then(|cs| cs.last()).cloned() {
+        if claim.owned && !shared(&groups, name, &claim.id) {
+            let run = project.resolve(&claim.id)?;
+            if run.active() || run.status == "lost" {
+                if !reserved.contains_key(&claim.id) {
+                    reserved.insert(claim.id.clone(), project.transition_guard(&run)?);
+                }
+                let pending = project.stop_locked(run, actor, Control::Down)?;
+                drop(guard);
+                stopped.push(project.wait_for_stop(pending)?);
+                guard = project.exclusive()?;
+                groups = claims(project)?;
+            }
+        }
+        if let Some(members) = groups.get_mut(name) {
+            members.retain(|c| c.id != claim.id);
+            if members.is_empty() {
+                groups.remove(name);
+            }
+            write_json(&project.storage.join("groups.json"), &groups)?;
+        }
     }
-    let _guard = project.exclusive()?;
-    let mut groups = claims(project)?;
-    groups.remove(name);
-    write_json(&project.storage.join("groups.json"), &groups)?;
+    if groups.remove(name).is_some() {
+        write_json(&project.storage.join("groups.json"), &groups)?;
+    }
     Ok(stopped)
 }

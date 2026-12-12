@@ -14,6 +14,19 @@ struct Pointer {
     revision: u128,
     id: Option<String>,
 }
+#[derive(Serialize, Deserialize)]
+struct ActiveIndex {
+    revision: u128,
+    ids: Vec<String>,
+}
+
+fn recipe(argv: &[String]) -> Option<&str> {
+    if argv.first()?.as_str() != crate::task::MARKER {
+        return None;
+    }
+    let digest = argv.get(1)?;
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
+}
 fn revision(dir: &Path) -> Result<u128> {
     Ok(fs::metadata(dir)?
         .modified()?
@@ -21,6 +34,44 @@ fn revision(dir: &Path) -> Result<u128> {
         .as_nanos())
 }
 impl Project {
+    // This cache is only for observation. Launch, authorization and pruning
+    // always use exact records under the project guard. An exit never creates
+    // another live ID, so re-checking just the cached IDs observes late exits.
+    pub fn active_runs(&self) -> Result<Vec<Run>> {
+        let file = self.storage.join("lookup/active.json");
+        let stamp = revision(&self.storage)?;
+        if fs::metadata(&file)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() < 30)
+            && let Ok(index) = crate::store::json_read::<ActiveIndex>(&file)
+            && index.revision == stamp
+            && let Ok(rows) = index
+                .ids
+                .iter()
+                .map(|id| self.read_run(&self.dir(id)?))
+                .collect::<Result<Vec<_>>>()
+            && revision(&self.storage)? == stamp
+        {
+            return Ok(rows.into_iter().filter(Run::active).collect());
+        }
+        let guard = self.try_exclusive()?;
+        let inventory = self.inventory()?;
+        inventory.report();
+        let runs: Vec<_> = inventory.runs.into_iter().filter(Run::active).collect();
+        if guard.is_some() && inventory.issues.is_empty() && revision(&self.storage)? == stamp {
+            let index = ActiveIndex {
+                revision: stamp,
+                ids: runs.iter().map(|r| r.id.clone()).collect(),
+            };
+            if fs::create_dir_all(self.storage.join("lookup")).is_ok() {
+                let _ = crate::store::publish(&file, &index, false);
+            }
+        }
+        Ok(runs)
+    }
+
     pub(crate) fn named(&self, name: &str) -> Result<Option<Run>> {
         check_name(name)?;
         let dir = self.storage.join("lookup");
@@ -88,13 +139,14 @@ impl Project {
             }
         }
         if complete && found.is_some() {
-            write_json(
+            let _ = crate::store::publish(
                 &file,
                 &Pointer {
                     revision: stamp,
                     id: found.as_ref().map(|r| r.id.clone()),
                 },
-            )?;
+                false,
+            );
         }
         Ok(found)
     }
@@ -106,7 +158,7 @@ impl Project {
         ids: Option<&BTreeSet<String>>,
     ) -> Result<Vec<String>> {
         let _guard = self.exclusive()?;
-        self.prune_locked(keep, apply, ids, None)
+        self.prune_locked(keep, apply, ids, None, None)
     }
     fn prune_locked(
         &self,
@@ -114,13 +166,20 @@ impl Project {
         apply: bool,
         ids: Option<&BTreeSet<String>>,
         protected: Option<&str>,
+        launching: Option<&str>,
     ) -> Result<Vec<String>> {
         if apply {
             self.clear_retired()?;
         }
         let mut claims = crate::services::protected(self)?;
-        let runs = self.list()?;
+        let inventory = self.inventory()?;
+        inventory.report();
+        let runs = inventory.runs;
+        let mut recipes = std::collections::BTreeMap::new();
         for run in &runs {
+            if let Some(digest) = recipe(&run.argv) {
+                *recipes.entry(digest.to_owned()).or_insert(0usize) += 1;
+            }
             if (run.active() || run.status == "lost")
                 && let Some(slot) = &run.crossfade
             {
@@ -147,6 +206,24 @@ impl Project {
             }
             if apply {
                 self.remove_record(&dir, &run)?;
+                // Only collect recipes whose last known reference was just
+                // retired. Unknown or partially published runs may still need one.
+                if inventory.issues.is_empty()
+                    && let Some(digest) = recipe(&run.argv)
+                    && let Some(count) = recipes.get_mut(digest)
+                {
+                    *count -= 1;
+                    if *count == 0 && launching != Some(digest) {
+                        let tasks = self.storage.join("tasks");
+                        if tasks.canonicalize().ok()
+                            == Some(self.storage.canonicalize()?.join("tasks"))
+                            && let Err(e) = fs::remove_file(tasks.join(digest))
+                            && e.kind() != std::io::ErrorKind::NotFound
+                        {
+                            eprintln!("Runfader recipe cleanup: {e}");
+                        }
+                    }
+                }
             }
             removed.push(run.id);
         }
@@ -195,7 +272,7 @@ impl Project {
         }
         Ok(())
     }
-    pub(crate) fn auto_prune_locked(&self, protected: Option<&str>) -> Result<()> {
+    pub(crate) fn auto_prune_locked(&self, protected: Option<&str>, argv: &[String]) -> Result<()> {
         let keep = std::env::var("RUNFADER_HISTORY_LIMIT")
             .ok()
             .map(|v| v.parse::<usize>())
@@ -212,7 +289,7 @@ impl Project {
         {
             return Ok(());
         }
-        self.prune_locked(keep, true, None, protected)?;
+        self.prune_locked(keep, true, None, protected, recipe(argv))?;
         fs::write(stamp, b"")?;
         Ok(())
     }

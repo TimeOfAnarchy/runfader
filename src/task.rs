@@ -136,17 +136,19 @@ pub(crate) fn launch_recipe(
 ) -> Result<Run> {
     recipe.validate(&recipe.root, &mut BTreeSet::new(), &mut BTreeSet::new())?;
     let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&recipe)?));
+    let _guard = project.exclusive()?;
     let dir = project.storage.join("tasks");
     fs::create_dir_all(&dir)?;
     let file = dir.join(&digest);
     if !file.exists() {
         write_json(&file, &recipe)?;
     }
-    project.launch(
+    project.start_locked(
         Some(name),
         vec![MARKER.into(), digest, recipe.root],
         project.root.clone(),
         actor,
+        crate::store::Start::default(),
     )
 }
 
@@ -171,7 +173,14 @@ pub fn child_command(project: &Project, digest: &str) -> Result<Vec<String>> {
     ])
 }
 
-pub fn execute(project: &Project, digest: &str) -> Result<i32> {
+pub fn validate_restart(project: &Project, run: &Run) -> Result<()> {
+    if run.argv.first().is_some_and(|s| s == MARKER) {
+        load(project, run.argv.get(1).context("missing task recipe")?)?;
+    }
+    Ok(())
+}
+
+fn load(project: &Project, digest: &str) -> Result<Recipe> {
     ensure!(
         digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid task recipe ID"
@@ -179,6 +188,11 @@ pub fn execute(project: &Project, digest: &str) -> Result<i32> {
     let recipe: Recipe =
         serde_json::from_reader(fs::File::open(project.storage.join("tasks").join(digest))?)?;
     recipe.validate(&recipe.root, &mut BTreeSet::new(), &mut BTreeSet::new())?;
+    Ok(recipe)
+}
+
+pub fn execute(project: &Project, digest: &str) -> Result<i32> {
+    let recipe = load(project, digest)?;
     let results = recipe
         .nodes
         .keys()

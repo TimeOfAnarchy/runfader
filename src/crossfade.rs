@@ -129,8 +129,11 @@ impl Project {
             old.argv.clone(),
             old.cwd.clone(),
             actor,
-            Some(&old),
-            crate::services::restart_policy(self, &old)?,
+            crate::store::Start {
+                previous: Some(&old),
+                policy: crate::services::restart_policy(self, &old)?,
+                group: None,
+            },
         )?;
         drop(guard);
 

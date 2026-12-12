@@ -63,6 +63,8 @@ pub struct Run {
     pub ended_ms: Option<u64>,
     pub stopped_by: Option<Actor>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_warning: Option<crate::logstore::Warning>,
     pub pinned: bool,
 }
 impl Run {
@@ -91,6 +93,26 @@ pub struct LogPage {
     pub truncated_before: Option<u64>,
     pub text: String,
 }
+
+#[derive(Debug, Serialize)]
+pub struct RecordIssue {
+    pub id: String,
+    pub error: String,
+}
+
+#[derive(Default)]
+pub struct Inventory {
+    pub runs: Vec<Run>,
+    pub issues: Vec<RecordIssue>,
+}
+
+impl Inventory {
+    pub fn report(&self) {
+        for issue in &self.issues {
+            eprintln!("Runfader skipped {}: {}", issue.id, issue.error);
+        }
+    }
+}
 #[derive(Clone)]
 pub struct Project {
     pub crossfade_slot: Option<crate::crossfade::Instance>,
@@ -100,9 +122,17 @@ pub struct Project {
     pub override_lease: bool,
     pub ports: Ports,
     pub lifetime: crate::lifetime::Lifetime,
+    pub disconnected: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub root: PathBuf,
     pub cwd: PathBuf,
     pub storage: PathBuf,
+}
+
+#[derive(Default)]
+pub(crate) struct Start<'a> {
+    pub previous: Option<&'a Run>,
+    pub policy: Option<Shutdown>,
+    pub group: Option<(&'a str, &'a [String])>,
 }
 
 pub(crate) fn now() -> u64 {
@@ -123,9 +153,13 @@ pub(crate) fn launch_reason(text: &str) -> Result<String> {
     Ok(text.trim().to_owned())
 }
 pub(crate) fn json_read<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+    let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_slice(&data).with_context(|| format!("parsing {}", path.display()))
 }
 pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    publish(path, value, true)
+}
+pub(crate) fn publish<T: Serialize>(path: &Path, value: &T, _retry: bool) -> Result<()> {
     let mut temp = NamedTempFile::new_in(path.parent().context("missing parent directory")?)?;
     serde_json::to_writer(&mut temp, value)?;
     temp.flush()?;
@@ -138,7 +172,8 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
             match temp.persist(path) {
                 Ok(_) => break,
                 Err(e)
-                    if matches!(e.error.raw_os_error(), Some(5 | 32 | 33))
+                    if _retry
+                        && matches!(e.error.raw_os_error(), Some(5 | 32 | 33))
                         && Instant::now() < deadline =>
                 {
                     temp = e.file;
@@ -231,6 +266,7 @@ impl Project {
             override_lease: false,
             ports: Ports::new(),
             lifetime: Default::default(),
+            disconnected: Default::default(),
         })
     }
     pub fn exclusive(&self) -> Result<File> {
@@ -249,16 +285,25 @@ impl Project {
     pub(crate) fn read_run(&self, dir: &Path) -> Result<Run> {
         let path = dir.join("state.json");
         let mut run: Run = json_read(&path)?;
-        ensure!(
-            dir.file_name() == Some(std::ffi::OsStr::new(&run.id)),
-            "mismatched run identity"
-        );
         if run.active() && !locked(&lock_file(&dir.join("live.lock"))?)? {
             run = json_read(&path)?;
+            // A Windows reader may have denied replacing the original state
+            // until the supervisor exited. A final receipt is authoritative.
+            if run.active() && dir.join("final.json").try_exists()? {
+                run = json_read(&dir.join("final.json"))?;
+                ensure!(!run.active(), "invalid final status");
+            }
             if run.active() {
                 run.status = "lost".into();
                 run.error = Some("Supervisor exited without a final status".into());
             }
+        }
+        ensure!(
+            dir.file_name() == Some(std::ffi::OsStr::new(&run.id)),
+            "mismatched run identity"
+        );
+        if run.active() || run.status == "lost" {
+            run.log_warning = json_read(&dir.join("log-warning.json")).ok();
         }
         run.pinned = dir.join("pinned").try_exists()?;
         if run.active() && run.status != "stopping" {
@@ -280,23 +325,34 @@ impl Project {
         Ok(run)
     }
     pub fn list(&self) -> Result<Vec<Run>> {
-        let mut runs = Vec::new();
+        let inventory = self.inventory()?;
+        inventory.report();
+        Ok(inventory.runs)
+    }
+    pub(crate) fn inventory(&self) -> Result<Inventory> {
+        let mut inventory = Inventory::default();
         for entry in fs::read_dir(&self.storage)? {
-            let dir = entry?.path();
-            if dir.join("state.json").is_file() {
-                match self.read_run(&dir) {
-                    Ok(run) => runs.push(run),
-                    Err(_) if !dir.exists() => {}
-                    Err(e) => return Err(e),
-                }
+            let entry = entry?;
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if self.dir(&id).is_err() {
+                continue;
+            }
+            let dir = entry.path();
+            match self.read_run(&dir) {
+                Ok(run) => inventory.runs.push(run),
+                Err(_) if !dir.try_exists()? => {}
+                Err(e) => inventory.issues.push(RecordIssue {
+                    id,
+                    error: format!("{e:#}"),
+                }),
             }
         }
-        runs.sort_by(|a, b| {
+        inventory.runs.sort_by(|a, b| {
             b.created_ms
                 .cmp(&a.created_ms)
                 .then_with(|| b.id.cmp(&a.id))
         });
-        Ok(runs)
+        Ok(inventory)
     }
     pub(crate) fn dir(&self, id: &str) -> Result<PathBuf> {
         ensure!(
@@ -322,7 +378,7 @@ impl Project {
         actor: Actor,
     ) -> Result<Run> {
         let _guard = self.exclusive()?;
-        self.start_locked(name, argv, cwd, actor, None, None)
+        self.start_locked(name, argv, cwd, actor, Start::default())
     }
     pub fn start_locked(
         &self,
@@ -330,9 +386,18 @@ impl Project {
         argv: Vec<String>,
         cwd: PathBuf,
         actor: Actor,
-        previous: Option<&Run>,
-        policy: Option<Shutdown>,
+        options: Start<'_>,
     ) -> Result<Run> {
+        let Start {
+            previous,
+            policy,
+            group,
+        } = options;
+        ensure!(
+            cwd.is_dir(),
+            "working directory unavailable: {}",
+            cwd.display()
+        );
         ensure!(
             !argv.is_empty() && !argv[0].is_empty(),
             "expected executable and arguments"
@@ -368,14 +433,14 @@ impl Project {
         if use_lifetime {
             self.lifetime.ensure_connected(self)?;
         }
-        if let Err(e) = self.auto_prune_locked(previous.map(|r| r.id.as_str())) {
+        if let Err(e) = self.auto_prune_locked(previous.map(|r| r.id.as_str()), &argv) {
             eprintln!("Runfader history maintenance: {e:#}");
         }
         let created_ms = now();
-        let dir = tempfile::Builder::new()
+        let staging = tempfile::Builder::new()
             .prefix(&format!("r-{created_ms}-"))
-            .tempdir_in(&self.storage)?
-            .keep();
+            .tempdir_in(&self.storage)?;
+        let dir = staging.path().to_owned();
         let id = dir
             .file_name()
             .context("invalid run directory")?
@@ -421,6 +486,7 @@ impl Project {
             ended_ms: None,
             stopped_by: None,
             error: None,
+            log_warning: None,
             pinned: inherit_pin,
         };
         if use_lifetime {
@@ -474,12 +540,30 @@ impl Project {
         }
         #[cfg(windows)]
         crate::windows_job::isolate_transport()?;
-        let mut worker = command.spawn().context("starting supervisor")?;
+        // A supervisor must never start a replacement that its groups cannot
+        // find. Publish the exact ID before spawning, under the project guard.
+        if let Some((group, order)) = group {
+            crate::services::attach(self, group, order, &run, true)?;
+        } else if run.name.is_some()
+            && let Some(old) = &run.previous
+        {
+            crate::services::transfer(self, old, &run)?;
+        }
+        let _dir = staging.keep();
+        let mut worker = match command.spawn() {
+            Ok(worker) => worker,
+            Err(error) => {
+                self.failed_launch(&dir, run, &error.to_string())?;
+                return Err(error).context("starting supervisor");
+            }
+        };
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if dir.join("state.json").exists() {
                 let result = self.read_run(&dir)?;
-                self.publish_name(&result)?;
+                if let Err(e) = self.publish_name(&result) {
+                    eprintln!("Runfader name cache for {id}: {e:#}");
+                }
                 // Windows releases the process handle on drop. Long-lived Unix
                 // callers must also reap their finished supervisor children.
                 #[cfg(unix)]
@@ -502,6 +586,11 @@ impl Project {
                 if dir.join("state.json").exists() {
                     continue;
                 }
+                self.failed_launch(
+                    &dir,
+                    run,
+                    &format!("supervisor exited ({status}) before startup"),
+                )?;
                 bail!(
                     "supervisor exited ({status}); see {}",
                     dir.join("supervisor.log").display()
@@ -513,6 +602,14 @@ impl Project {
             }
             thread::sleep(Duration::from_millis(15));
         }
+    }
+    fn failed_launch(&self, dir: &Path, mut run: Run, error: &str) -> Result<()> {
+        run.status = "failed".into();
+        run.ended_ms = Some(now());
+        run.error = Some(error.to_owned());
+        write_json(&dir.join("state.json"), &run)?;
+        let _ = self.publish_name(&run);
+        Ok(())
     }
     pub fn supervise(&self, id: &str) -> Result<()> {
         let dir = self.dir(id)?;
@@ -546,7 +643,14 @@ impl Project {
             }
             _ => None,
         };
-        write_json(&dir.join("state.json"), &run)?;
+        run.log_warning = json_read(&dir.join("log-warning.json")).ok();
+        if let Err(e) = write_json(&dir.join("state.json"), &run) {
+            if !dir.join("state.json").try_exists()? {
+                return Err(e);
+            }
+            eprintln!("Runfader final status: {e:#}");
+            write_json(&dir.join("final.json"), &run)?;
+        }
         result.map(|_| ())
     }
     fn run_child(&self, dir: &Path, run: &mut Run) -> Result<Option<crate::lifetime::Lifetime>> {
@@ -657,10 +761,7 @@ impl Project {
                     break;
                 }
                 if pump.as_ref().is_some_and(|p| p.is_finished()) {
-                    pump.take()
-                        .unwrap()
-                        .join()
-                        .map_err(|_| anyhow!("log writer stopped unexpectedly"))??;
+                    crate::logstore::finish(pump.take().unwrap(), dir);
                 }
                 if let Some(status) = child.inner_mut().try_wait()? {
                     run.exit_code = status.code();
@@ -700,8 +801,7 @@ impl Project {
                 pump.is_finished(),
                 "log stream remained open after managed process tree exited"
             );
-            pump.join()
-                .map_err(|_| anyhow!("log writer stopped unexpectedly"))??;
+            crate::logstore::finish(pump, dir);
         }
         monitor?;
         Ok(auto_stopped.then_some(lifetime))
@@ -745,15 +845,27 @@ impl Project {
         let _guard = self.exclusive()?;
         self.stop_locked(self.resolve(target)?, actor, action)
     }
-    pub fn stop_agent_runs(&self) -> Result<usize> {
+    pub fn stop_agent_runs(&self, owner: Option<&str>) -> Result<(usize, Vec<RecordIssue>, usize)> {
         // Pin, launch and restart take this same lock. Select and mark exact
         // generations together, then let their supervisors drain independently.
         let _guard = self.exclusive()?;
         let mut requested = 0;
+        let mut cancelled = 0;
         let mut errors = Vec::new();
-        for run in self.list()? {
+        let inventory = self.inventory()?;
+        inventory.report();
+        for run in inventory.runs {
+            if !run.pinned
+                && let Some(restart) = self.pending_restart(&run)?
+                && restart.actor == Actor::Agent
+                && (owner.is_none() || restart.owner.as_deref() == owner)
+            {
+                self.cancel_restart_locked(&run)?;
+                cancelled += 1;
+            }
             if run.actor != Actor::Agent
                 || run.pinned
+                || (owner.is_some() && run.owner.as_deref() != owner)
                 || !matches!(run.status.as_str(), "starting" | "running")
             {
                 continue;
@@ -769,9 +881,9 @@ impl Project {
             "Stop requested for {requested} agent runs. Errors: {}",
             errors.join(", ")
         );
-        Ok(requested)
+        Ok((requested, inventory.issues, cancelled))
     }
-    fn stop_locked(&self, mut run: Run, actor: Actor, action: Control) -> Result<Run> {
+    pub(crate) fn stop_locked(&self, mut run: Run, actor: Actor, action: Control) -> Result<Run> {
         let reason = self.authorize(&run, actor, action)?;
         let dir = self.dir(&run.id)?;
         if run.status == "lost" {
@@ -805,14 +917,40 @@ impl Project {
         }
         self.read_run(&dir)
     }
-    pub(crate) fn wait_for_stop(&self, mut run: Run) -> Result<Run> {
+    pub(crate) fn wait_for_stop(&self, run: Run) -> Result<Run> {
+        self.wait_for_drain(run, || Ok(()))
+    }
+    fn wait_for_drain(&self, mut run: Run, check: impl Fn() -> Result<()>) -> Result<Run> {
         let dir = self.dir(&run.id)?;
         while run.active() {
+            check()?;
             thread::sleep(POLL);
             run = self.read_run(&dir)?;
         }
         ensure!(run.status != "lost", "supervisor disappeared during stop");
         Ok(run)
+    }
+    pub(crate) fn pending_restart(&self, run: &Run) -> Result<Option<RestartRequest>> {
+        let dir = self.dir(&run.id)?;
+        let path = dir.join("restart.json");
+        if !path.try_exists()? || !lock_held(&dir.join("restart.lock"))? {
+            return Ok(None);
+        }
+        Ok(Some(json_read(&path)?))
+    }
+    fn cancel_restart_locked(&self, run: &Run) -> Result<()> {
+        fs::remove_file(self.dir(&run.id)?.join("restart.json"))?;
+        Ok(())
+    }
+    pub fn cancel_restart(&self, target: &str) -> Result<()> {
+        let _guard = self.exclusive()?;
+        let run = self.resolve(target)?;
+        ensure!(
+            self.pending_restart(&run)?.is_some(),
+            "no pending restart for {}",
+            run.id
+        );
+        self.cancel_restart_locked(&run)
     }
     pub fn restart(&self, target: &str, actor: Actor) -> Result<Run> {
         let guard = self.exclusive()?;
@@ -833,10 +971,39 @@ impl Project {
             crate::environment::restore(&blob)?;
         }
         let policy = crate::services::restart_policy(self, &run)?;
+        ensure!(
+            run.cwd.is_dir(),
+            "working directory unavailable: {}",
+            run.cwd.display()
+        );
+        crate::task::validate_restart(self, &run)?;
+        crate::services::preflight_restart(self, &run.id)?;
+        let dir = self.dir(&run.id)?;
+        let marker = dir.join("restart.json");
+        let request = lock_file(&dir.join("restart.lock"))?;
+        request.try_lock()?;
+        write_json(
+            &marker,
+            &RestartRequest {
+                actor,
+                owner: self.owner.clone(),
+                reason: self.reason.clone(),
+            },
+        )?;
+        let check = || {
+            ensure!(
+                !self.disconnected.load(std::sync::atomic::Ordering::Acquire),
+                "restart cancelled: MCP session closed"
+            );
+            ensure!(marker.try_exists()?, "restart cancelled by developer");
+            Ok(())
+        };
+        check()?;
         let pending = self.stop_locked(run, actor, Control::Restart)?;
         drop(guard);
-        let old = self.wait_for_stop(pending)?;
+        let old = self.wait_for_drain(pending, check)?;
         let _guard = self.exclusive()?;
+        check()?;
         let old = self.resolve(&old.id)?;
         old.allow_control(actor)?;
         if let Some(name) = &old.name {
@@ -845,16 +1012,17 @@ impl Project {
                 "a newer run of {name} exists"
             );
         }
-        let next = self.start_locked(
+        self.start_locked(
             old.name.clone(),
             old.argv.clone(),
             old.cwd.clone(),
             actor,
-            Some(&old),
-            policy,
-        )?;
-        crate::services::transfer(self, &old.id, &next)?;
-        Ok(next)
+            Start {
+                previous: Some(&old),
+                policy,
+                group: None,
+            },
+        )
     }
     pub fn wait(&self, target: &str, seconds: u64) -> Result<Run> {
         ensure!(seconds <= 120, "timeout must be at most 120 seconds");
@@ -876,4 +1044,11 @@ impl Project {
     pub fn plain_logs(&self, target: &str, cursor: Option<u64>, max_bytes: u64) -> Result<LogPage> {
         crate::logstore::read(&self.resolve(target)?, cursor, max_bytes, true)
     }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RestartRequest {
+    pub actor: Actor,
+    pub owner: Option<String>,
+    pub reason: Option<String>,
 }
