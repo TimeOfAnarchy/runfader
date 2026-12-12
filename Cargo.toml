@@ -1,6 +1,6 @@
 [package]
 name = "runfader"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 description = "A local process manager for VS Code and coding agents, with a shared CLI and MCP server"
 license = "MIT"
@@ -19,9 +19,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
+toml_edit = "0.25"
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Console", "Win32_Security_Cryptography", "Win32_System_SystemServices", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
+windows = { version = "0.62", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Console", "Win32_Security_Cryptography", "Win32_System_SystemServices", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_ProcessStatus"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

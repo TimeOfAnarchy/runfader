@@ -9,6 +9,8 @@ const { colorLog } = require('./color-log');
 const { runStatus } = require('./run-status');
 const { historyTasks, runCount, clearHistory } = require('./history');
 const { dashboards } = require('./dashboard');
+const { formatUsage } = require('./workspace-map');
+const peers = require('./peers');
 const { planLines, explainLines, doctorLines, describeHealth } = require('./diagnostics');
 const ru = vscode.env.language.startsWith('ru');
 const ui = (en, translated) => (ru ? translated : en);
@@ -38,6 +40,7 @@ const historyStatus = {
   lost: ui('Supervisor lost', 'Связь потеряна'),
 };
 
+let deactivate;
 function activate(context) {
   const binary = context.asAbsolutePath(
     path.join(
@@ -47,6 +50,13 @@ function activate(context) {
   );
   const changed = new vscode.EventEmitter();
   const watched = new Map();
+  const demos = new WeakSet();
+  const peerDirectory = path.join(context.globalStorageUri.fsPath, 'open-folders');
+  const metrics = new Map();
+  function getMetrics(folder, run) {
+    const reading = metrics.get(folder.uri.toString())?.get(run.id);
+    if (reading && run.pid && reading.pid === run.pid && isLive(run.status)) return reading;
+  }
   const cache = new Map();
   const warnings = new Map();
   const retryFolders = new Set();
@@ -56,7 +66,11 @@ function activate(context) {
   const status = runStatus(vscode, ui, (item) => showLog(item, { follow: false }), reportError);
   const workspaces = () =>
     (vscode.workspace.workspaceFolders || []).filter(
-      (folder) => folder.uri.scheme === 'file',
+      (folder) =>
+        folder.uri.scheme === 'file' ||
+        (folder.uri.scheme === 'vscode-remote' &&
+          vscode.env.remoteName &&
+          context.extension.extensionKind === vscode.ExtensionKind.Workspace),
     );
   let refreshTimer;
   let loading, queued = false, probing = false;
@@ -96,10 +110,15 @@ function activate(context) {
         ['--json', '--project', folder.uri.fsPath, ...args],
         {
           cwd: folder.uri.fsPath,
+          env: demos.has(folder)
+            ? { ...process.env, RUNFADER_STATE_DIR: path.join(folder.uri.fsPath, '.state') }
+            : undefined,
           windowsHide: true,
           encoding: 'utf8',
           maxBuffer: 16 * 1024 * 1024,
-          timeout: ['location', 'graph', 'ps', 'activity'].includes(args[0]) ? 10000 : 0,
+          timeout: ['location', 'graph', 'ps', 'activity', 'stats', 'connect'].includes(args[0])
+            ? 10000
+            : 0,
         },
         (err, stdout, stderr) => {
           if (err) {
@@ -142,7 +161,7 @@ function activate(context) {
       const id = folder.uri.toString();
       if (sources.has(id)) continue;
       const source = cli(folder, 'location').then((storage) =>
-        provide(folder, storage),
+        provide(folder, storage, peerDirectory),
       );
       sources.set(id, source);
       source.catch(() => {
@@ -192,15 +211,59 @@ function activate(context) {
     const key = runs => JSON.stringify(runs.filter(r => isLive(r.status))
       .map(r => [r.id, r.status, r.pid, r.pinned, r.name, r.owner, r.actor, !!r.pending_restart]));
     try {
-      await Promise.all(workspaces().map(async folder => {
-        const id = folder.uri.toString();
-        const prior = cache.get(id);
-        if (!watched.has(id) || !prior || retryFolders.has(id)) return schedule();
-        if (!prior.some(r => isLive(r.status))) return;
-        try {
-          if (key(await cli(folder, 'activity')) !== key(prior)) schedule();
-        } catch { schedule(); }
-      }));
+      await board.updatePeers();
+      const folders = [...workspaces(), ...board.extraFolders()];
+      for (const id of metrics.keys()) {
+        if (!folders.some((f) => f.uri.toString() === id)) metrics.delete(id);
+      }
+      let updated = false;
+      await Promise.all(
+        folders.map(async (folder) => {
+          const id = folder.uri.toString();
+          const prior = cache.get(id);
+          const external = demos.has(folder) || folder.peer;
+          if (!external && (!watched.has(id) || !prior || retryFolders.has(id))) return schedule();
+          if (!external && !prior.some((r) => isLive(r.status))) {
+            metrics.delete(id);
+            return;
+          }
+          try {
+            if (!external && !view.visible && !board.isVisible(folder)) {
+              metrics.delete(id);
+              if (key(await cli(folder, 'activity')) !== key(prior)) schedule();
+              return;
+            }
+            const sample = await cli(folder, 'stats');
+            if (closed) return;
+            metrics.set(
+              id,
+              new Map(
+                sample.runs.map((r) => [
+                  r.id,
+                  {
+                    pid: r.pid,
+                    cpu: r.cpu_percent,
+                    ram: r.rss_bytes,
+                    count: r.processes,
+                    partial: !!r.partial,
+                    sampled: sample.sampled_ms,
+                  },
+                ]),
+              ),
+            );
+            updated = true;
+            if (!external && key(sample.runs) !== key(prior)) schedule();
+            if (demos.has(folder)) board.checkDemo(folder, sample.runs);
+          } catch {
+            updated = metrics.delete(id) || updated;
+            if (!external) schedule();
+          }
+        }),
+      );
+      if (!closed && updated) {
+        if (view.visible) changed.fire();
+        board.updateMetrics();
+      }
     } finally { probing = false; }
   }
 
@@ -310,6 +373,24 @@ function activate(context) {
         icon: 'type-hierarchy',
       },
       { kind: 'active', folder, label: ui('Current runs', 'Сейчас'), items: live },
+      {
+        kind: 'shortcut',
+        folder,
+        label: ui('Connect an agent…', 'Подключить агента…'),
+        command: 'connect',
+        icon: 'plug',
+      },
+      ...(!runs.length
+        ? [
+            {
+              kind: 'shortcut',
+              folder,
+              label: ui('Try the live demo', 'Попробовать демо'),
+              command: 'demo',
+              icon: 'beaker',
+            },
+          ]
+        : []),
       { kind: 'history', folder, label: ui('Run history', 'История запусков'), items: ended },
     ].filter(item => !item.items || item.items.length);
   }
@@ -320,7 +401,19 @@ function activate(context) {
         const folders = workspaces();
         return folders.length === 1
           ? folderItems(folders[0])
-          : folders.map((folder) => ({ kind: 'folder', folder }));
+          : [
+              ...(folders.length > 1
+                ? [
+                    {
+                      kind: 'shortcut',
+                      label: ui('All projects map', 'Карта всех проектов'),
+                      command: 'mapAll',
+                      icon: 'type-hierarchy',
+                    },
+                  ]
+                : []),
+              ...folders.map((folder) => ({ kind: 'folder', folder })),
+            ];
       }
       if (item.kind === 'folder') return folderItems(item.folder);
       if (item.kind === 'history') return historyTasks(item.folder, item.items);
@@ -377,8 +470,10 @@ function activate(context) {
       const when = r.ended_ms != null ? historyTime.format(r.ended_ms)
         : ui('Started ', 'Запущен ') + historyTime.format(r.created_ms);
       const activeStatus = r.status === 'stopping' ? ui('Stopping…', 'Завершается…') : r.status;
+      const usage = getMetrics(item.folder, r);
       row.description = [
         item.history ? '' : activeStatus,
+        formatUsage(usage),
         r.status === 'failed' ? exit : '',
         item.history ? when : '',
         r.lease_history?.length ? ui('Lease override', 'Вмешательство агента') : '',
@@ -394,6 +489,12 @@ function activate(context) {
         .filter(Boolean)
         .join(' · ');
       row.tooltip = [
+        usage &&
+          formatUsage(usage) +
+            ' · ' +
+            usage.count +
+            ui(' processes', ' проц.') +
+            (usage.partial ? ui(' (partial)', ' (неполные данные)') : ''),
         r.reason && ui('Launch reason · ', 'Цель запуска · ') + r.reason,
         r.owner && ui('Session · ', 'Сессия · ') + r.owner,
         r.argv.join(' '),
@@ -513,15 +614,22 @@ function activate(context) {
         sink.append('\n[Runfader · earlier output expired]\n');
       if (page.text) sink.append(page.text);
       if (page.more && page.next_cursor > page.cursor) session.dirty = true;
+    } catch (error) {
+      if (session === logSession && !closed) throw error;
     } finally {
       session.reading = false;
       if (session === logSession && session.dirty) queueLog(session);
     }
   }
-  function showLog(item, { continuing = false, color = false, follow = !item?.history } = {}) {
-    if (!item?.run) return;
+  function closeLog(folder) {
+    if (!logSession || (folder && logSession.folder !== folder)) return;
     clearTimeout(logSession?.timer);
     logSession?.unwatch?.();
+    logSession = undefined;
+  }
+  function showLog(item, { continuing = false, color = false, follow = !item?.history } = {}) {
+    if (!item?.run || closed) return;
+    closeLog();
     const latest =
       item.run.name &&
       cache
@@ -614,10 +722,12 @@ function activate(context) {
     for (const entry of tasks) {
       items.push({
         label: entry.name,
-        description: entry.service
-          ? 'Runfader · ' + entry.service
-          : entry.source,
-        detail: entry.unavailable,
+        description: entry.service ? 'Runfader · ' + entry.service : entry.source,
+        detail:
+          entry.unavailable ||
+          (entry.source === 'pyproject.toml' && entry.argv?.[1] === '-c'
+            ? entry.argv.slice(-2).join(':')
+            : entry.argv?.join(' ')),
         entry,
       });
     }
@@ -730,8 +840,88 @@ function activate(context) {
       if (item?.run) return inspectRun(item.folder, item.run.id, action);
     });
   }
+  async function connectAgent(folder, client) {
+    folder = folder || (await pickFolder());
+    if (!folder) return;
+    if (!client) {
+      const pick = await vscode.window.showQuickPick(
+        [
+          { label: 'Codex', id: 'codex', description: '.codex/config.toml' },
+          { label: 'Claude Code', id: 'claude', description: '.mcp.json' },
+        ],
+        { title: ui('Add Runfader to ', 'Подключить Runfader к ') + folder.name },
+      );
+      if (!pick) return;
+      client = pick.id;
+    }
+    const current = workspaces().find((f) => f.uri.toString() === folder.uri.toString());
+    if (!current || !vscode.workspace.isTrusted)
+      throw Error(
+        ui(
+          'Open a trusted workspace to connect an agent.',
+          'Откройте доверенный проект для подключения агента.',
+        ),
+      );
+    const codex = client === 'codex';
+    const relative = codex ? '.codex/config.toml' : '.mcp.json';
+    const uri = vscode.Uri.joinPath(current.uri, ...relative.split('/'));
+    const normalize = (file) => (process.platform === 'win32' ? file.toLowerCase() : file);
+    if (
+      vscode.workspace.textDocuments.some(
+        (doc) => doc.isDirty && normalize(doc.uri.fsPath) === normalize(uri.fsPath),
+      )
+    )
+      throw Error(
+        ui('Save changes before connecting. ', 'Сначала сохраните изменения в ') + relative,
+      );
+    const result = await cli(current, 'connect', client);
+    await vscode.commands.executeCommand('setContext', 'runfader.agentConnected', true);
+    const open = ui('Open configuration', 'Открыть конфигурацию');
+    const label = codex ? 'Codex' : 'Claude Code';
+    const next = codex
+      ? ui('Reopen Codex in this trusted project.', 'Откройте Codex заново в доверенном проекте.')
+      : ui(
+          'Restart Claude Code and approve the project server.',
+          'Перезапустите Claude Code и подтвердите сервер проекта.',
+        );
+    const action = result.changed
+      ? ui('Configured', 'Настроено')
+      : ui('Already configured', 'Уже настроено');
+    vscode.window
+      .showInformationMessage(
+        `Runfader · ${label} · ${current.name} · ${action} (${relative}). ${next}`,
+        open,
+      )
+      .then((choice) => {
+        if (choice === open) return vscode.window.showTextDocument(uri);
+      })
+      .then(undefined, reportError);
+    return result;
+  }
+  register('connect', (folder) => connectAgent(folder));
+  register('connectCodex', (folder) => connectAgent(folder?.uri ? folder : undefined, 'codex'));
+  register('connectClaude', (folder) => connectAgent(folder?.uri ? folder : undefined, 'claude'));
+  register('getStarted', () =>
+    vscode.commands.executeCommand(
+      'workbench.action.openWalkthrough',
+      context.extension.id + '#runfader.start',
+      false,
+    ),
+  );
   const board = dashboards(context, {
-    doctor, inspectRun, previewDown, openService,
+    peerDirectory,
+    closeLog,
+    binary,
+    demos,
+    connectAgent,
+    getMetrics,
+    ui,
+    workspaces,
+    pickFolder,
+    doctor,
+    inspectRun,
+    previewDown,
+    openService,
     cli,
     choose,
     stopAgentRuns,
@@ -739,8 +929,11 @@ function activate(context) {
     refresh,
     report: reportError,
   });
+  register('demo', () => board.showDemo());
+  register('mapAll', () => board.show());
   register('pickTask', choose);
   register('map', async (folder) => {
+    if (!folder && workspaces().length > 1) return board.show();
     folder = folder || (await pickFolder());
     if (folder) return board.show(folder);
   });
@@ -846,8 +1039,28 @@ function activate(context) {
     vscode.window.showInformationMessage('Runfader MCP configuration copied.');
   });
   const healthTimer = setInterval(() => probeActive().catch(reportError), 2400);
+  let closing;
+  deactivate = () => {
+    if (!closing) {
+      closed = true;
+      clearInterval(healthTimer);
+      clearTimeout(refreshTimer);
+      closeLog();
+      for (const watcher of watched.values()) watcher.close();
+      closing = Promise.allSettled([
+        board.dispose(),
+        ...[...sources.values()].map(async (source) => (await source).dispose()),
+      ]);
+    }
+    return closing;
+  };
   context.subscriptions.push(
-    vscode.window.onDidChangeWindowState(state => { if (state.focused) schedule(); }),
+    vscode.window.onDidChangeWindowState((state) => {
+      if (state.focused) schedule();
+    }),
+    view.onDidChangeVisibility(({ visible }) => {
+      if (visible) probeActive().catch(reportError);
+    }),
     view,
     changed,
     channel,
@@ -858,24 +1071,10 @@ function activate(context) {
     vscode.workspace.onDidChangeWorkspaceFolders(() =>
       registerSources().catch(reportError),
     ),
-    {
-      dispose() {
-        closed = true;
-        clearInterval(healthTimer);
-        for (const source of sources.values())
-          source.then(
-            (s) => s.dispose(),
-            () => {},
-          );
-        clearTimeout(refreshTimer);
-        clearTimeout(logSession?.timer);
-        logSession?.unwatch?.();
-        for (const watcher of watched.values()) watcher.close();
-      },
-    },
+    { dispose: deactivate },
   );
   const ready = Promise.all([refresh(), registerSources()]);
   ready.catch(reportError);
   return { ready, provider, refresh, mcpProvider, launchTask, listTasks };
 }
-module.exports = { activate };
+module.exports = { activate, deactivate: () => deactivate?.() };

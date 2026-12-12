@@ -10,8 +10,10 @@ try {
     $dist = Join-Path $root 'dist'
     $bin = Join-Path $root 'extension/bin'
     New-Item -ItemType Directory -Force -Path $dist,$bin | Out-Null
-    Copy-Item -LiteralPath target/release/runfader.exe -Destination $bin
-    Copy-Item -LiteralPath target/release/runfader.exe -Destination $dist
+    $build = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
+    $executable = Join-Path $build 'release/runfader.exe'
+    Copy-Item -LiteralPath $executable -Destination $bin
+    Copy-Item -LiteralPath $executable -Destination $dist
     Copy-Item -LiteralPath README.md -Destination extension/README.md
     Copy-Item -LiteralPath LICENSE -Destination extension/LICENSE
     node scripts/binary-notices.cjs x86_64-pc-windows-msvc extension/notices

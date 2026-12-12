@@ -8,6 +8,9 @@
 !catalog-provider.js
 !project-map.js
 !dashboard.js
+!workspace-map.js
+!onboarding.js
+!peers.js
 !diagnostics.js
 !media/
 !media/faders.svg
@@ -15,6 +18,7 @@
 !media/dashboard.html
 !media/dashboard.js
 !media/dashboard.css
+!media/start-*.svg
 !map.schema.json
 !services.schema.json
 !bin/

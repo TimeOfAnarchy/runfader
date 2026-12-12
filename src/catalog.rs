@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod discover;
 mod editor;
 mod resolve;
 
@@ -29,11 +30,12 @@ pub struct Catalog {
     inputs: Vec<Value>,
     options: Value,
     folders: BTreeMap<String, String>,
-    warning: Option<String>,
+    warnings: Vec<String>,
 }
 struct Entry {
     source: String,
     service: Option<String>,
+    discovered: Option<Vec<String>>,
     config: Value,
 }
 #[derive(Serialize)]
@@ -104,7 +106,7 @@ impl Catalog {
             inputs: array(&disk, "inputs")?.to_vec(),
             options: json!({}),
             folders: BTreeMap::new(),
-            warning: None,
+            warnings: Vec::new(),
         };
         for task in array(&disk, "tasks")? {
             let config = platform(task);
@@ -120,6 +122,7 @@ impl Catalog {
                 Entry {
                     source: "tasks.json".into(),
                     service: None,
+                    discovered: None,
                     config,
                 },
             );
@@ -141,6 +144,7 @@ impl Catalog {
                 .or_insert_with(|| Entry {
                     source: "Runfader".into(),
                     service: None,
+                    discovered: None,
                     config: Value::Null,
                 });
             entry.service = Some(id.to_owned());
@@ -161,10 +165,13 @@ impl Catalog {
                 Entry {
                     source: "Runfader".into(),
                     service: Some(id.clone()),
+                    discovered: None,
                     config: Value::Null,
                 },
             );
         }
+
+        discover::load(project, &mut catalog);
 
         // Reserve file and service names before merging the transient editor
         // catalog, so disconnecting the editor cannot redirect a provider launch.
@@ -181,6 +188,12 @@ impl Catalog {
                     let mut name = task.name;
                     if let Some(entry) = catalog.tasks.get_mut(&name) {
                         if aliases.contains_key(name.as_str()) {
+                            continue;
+                        }
+                        if entry.discovered.is_some()
+                            && task.source == "npm"
+                            && entry.source == "package.json"
+                        {
                             continue;
                         }
                         if task.source == "tasks.json" && entry.source == "tasks.json" {
@@ -205,13 +218,16 @@ impl Catalog {
                         Entry {
                             source: task.source,
                             service: None,
+                            discovered: None,
                             config: platform(&task.config),
                         },
                     );
                 }
             }
             Ok(None) => {}
-            Err(error) => catalog.warning = Some(format!("Editor tasks unavailable: {error:#}")),
+            Err(error) => catalog
+                .warnings
+                .push(format!("Editor tasks unavailable: {error:#}")),
         }
         if let Some(options) = disk.get("options") {
             merge(&mut catalog.options, options);
@@ -226,6 +242,7 @@ impl Catalog {
             .iter()
             .filter(|(name, entry)| {
                 name.to_lowercase().contains(&q)
+                    || entry.source.to_lowercase().contains(&q)
                     || entry
                         .service
                         .as_ref()
@@ -240,6 +257,9 @@ impl Catalog {
                 let mut row = json!({"name":name,"source":entry.source});
                 if let Some(s) = &entry.service {
                     row["service"] = json!(s);
+                } else if let Some(argv) = &entry.discovered {
+                    row["argv"] = json!(argv);
+                    row["discovered"] = json!(true);
                 } else {
                     let params = Parameters::default();
                     let mut resolver = resolve::Resolver::new(self, project, &params, true);
@@ -257,8 +277,8 @@ impl Catalog {
             })
             .collect();
         let mut page = json!({"tasks":items,"total":matches.len()});
-        if let Some(warning) = &self.warning {
-            page["warning"] = json!(warning);
+        if !self.warnings.is_empty() {
+            page["warning"] = json!(self.warnings.join("\n"));
         }
         if offset.saturating_add(limit) < matches.len() {
             page["next_offset"] = json!(offset + limit);

@@ -9,10 +9,21 @@ use std::{
 mod linux;
 #[cfg(target_os = "linux")]
 use linux::ports;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::sample;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 use windows::ports;
+#[cfg(windows)]
+pub(crate) use windows::sample;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn sample(_: &Project, runs: &[Run]) -> Vec<crate::metrics::Tree> {
+    runs.iter()
+        .map(|_| crate::metrics::Tree::default())
+        .collect()
+}
 
 type Ports = HashMap<usize, BTreeSet<u16>>;
 

@@ -1,4 +1,6 @@
 const vscode = require('vscode');
+const onHost = (uri) =>
+  uri?.scheme === 'file' || (uri?.scheme === 'vscode-remote' && vscode.env.remoteName);
 
 const osKey = { win32: 'windows', darwin: 'osx', linux: 'linux' }[
   process.platform
@@ -120,7 +122,7 @@ async function snapshot(folder) {
     options,
     folders: Object.fromEntries(
       (vscode.workspace.workspaceFolders || [])
-        .filter((f) => f.uri.scheme === 'file')
+        .filter((f) => onHost(f.uri))
         .map((f) => [f.name, f.uri.fsPath]),
     ),
   };
@@ -151,9 +153,7 @@ async function parameters(entry) {
   const active = vscode.window.activeTextEditor?.document.uri;
   return {
     inputs,
-    ...(entry.needs_file && active?.scheme === 'file'
-      ? { file: active.fsPath }
-      : {}),
+    ...(entry.needs_file && onHost(active) ? { file: active.fsPath } : {}),
   };
 }
 module.exports = { snapshot, parameters };

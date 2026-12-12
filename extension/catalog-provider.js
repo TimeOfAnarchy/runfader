@@ -3,11 +3,14 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomBytes } = require('node:crypto');
 const { snapshot } = require('./task-catalog');
+const peers = require('./peers');
 
 // Only task declarations cross this connection. Process control stays in Rust.
-async function provide(folder, storage) {
+async function provide(folder, storage, peerDirectory) {
   const token = randomBytes(32).toString('hex');
   const proof = randomBytes(32).toString('hex');
+  const challenge = peers.presence();
+  let closed = false;
   const server = net.createServer((socket) => {
     socket.setTimeout(15000, () => socket.destroy());
     socket.on('error', () => socket.destroy());
@@ -20,6 +23,11 @@ async function provide(folder, storage) {
       }
       if (!request.endsWith('\n')) return;
       socket.off('data', receive);
+      if (closed) return socket.destroy();
+      if (request === challenge.question) {
+        socket.end(challenge.answer);
+        return;
+      }
       if (request !== token + '\n') {
         socket.destroy();
         return;
@@ -50,10 +58,17 @@ async function provide(folder, storage) {
     server.close();
     throw e;
   }
+  const unpublish =
+    peerDirectory &&
+    (await peers
+      .announce(peerDirectory, folder, storage, server.address().port, challenge)
+      .catch(() => undefined));
   return {
-    dispose() {
+    async dispose() {
+      if (closed) return;
+      closed = true;
       server.close();
-      fs.unlink(file).catch(() => {});
+      await Promise.all([unpublish?.(), fs.unlink(file).catch(() => {})]);
     },
   };
 }

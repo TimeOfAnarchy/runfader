@@ -25,7 +25,7 @@ fn tools() -> Vec<Value> {
     };
     add(
         "list_tasks",
-        "Discover shared tasks by name. Returns exact names, declared inputs and availability. Use query to narrow the list, then run_task to launch.",
+        "Discover project services and tasks from VS Code, package.json, pyproject.toml, Makefiles and Docker Compose. Filter by name or source. Inspect argv for discovered tasks before run_task.",
         json!({"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0}}),
         &[],
     );
@@ -40,6 +40,12 @@ fn tools() -> Vec<Value> {
         "Launch a background executable with literal arguments. An active matching name is reused.",
         json!({"name":string,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session,"ports":ports}),
         &["argv"],
+    );
+    add(
+        "stats",
+        "Sample managed service trees for 250 ms. CPU percent uses 100 per logical core, RSS is in bytes. Use target for one run or service. Null metrics indicate unavailable counters.",
+        json!({"target":string}),
+        &[],
     );
     add(
         "ps",
@@ -319,6 +325,10 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
             );
             brief(&project.launch(p.name, p.argv, cwd, agent)?)
         }
+        "stats" => crate::metrics::stats(
+            project,
+            args.get("target").map(|_| param("target")).transpose()?,
+        )?,
         "ps" => {
             let flag = |k: &str| {
                 args.get(k)
@@ -498,7 +508,7 @@ pub fn serve(mut project: Project) -> Result<()> {
                                 .filter(|v| VERSIONS.contains(v))
                                 .unwrap_or(VERSIONS[0]);
                             Ok(
-                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project processes so the developer can see them. Discover tasks with list_tasks and launch by exact name with run_task. Include a short reason when launching or restarting. Use wait_any with run IDs to watch several tasks for failure. Use ps to find an existing run and its ports. Use wait_for with the run ID for readiness (pattern and cursor:0 for startup, or port), or exit:true for completion. Use logs with grep or level:error for diagnostics and next_cursor for more output. Add ttl in seconds or stop_with_session to agent-only watchers. Respect pins and session owners. Override a foreign lease only for a required control action and explain why. Use health to check readiness, explain for owners and dependencies, and doctor for diagnostics. Preview down with plan:true and pass its token as expect. Use restart for a new generation. Use map for the shared process graph, plan for launch order and up to start a group. Put launch dependencies in runfader.json and labeled runtime links in runfader.map.json."}),
+                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project processes so the developer can see them. Discover tasks with list_tasks and launch by exact name with run_task. Include a short reason when launching or restarting. Use wait_any with run IDs to watch several tasks for failure. Use ps to find an existing run and its ports, and stats to sample CPU and resident memory. Use wait_for with the run ID for readiness (pattern and cursor:0 for startup, or port), or exit:true for completion. Use logs with grep or level:error for diagnostics and next_cursor for more output. Add ttl in seconds or stop_with_session to agent-only watchers. Respect pins and session owners. Override a foreign lease only for a required control action and explain why. Use health to check readiness, explain for owners and dependencies, and doctor for diagnostics. Preview down with plan:true and pass its token as expect. Use restart for a new generation. Use map for the shared process graph, plan for launch order and up to start a group. Put launch dependencies in runfader.json and labeled runtime links in runfader.map.json."}),
                             )
                         }
                         Some("ping") => Ok(json!({})),
@@ -523,6 +533,7 @@ pub fn serve(mut project: Project) -> Result<()> {
                                             | "run_task"
                                             | "list_tasks"
                                             | "doctor"
+                                            | "stats"
                                             | "explain"
                                             | "health"
                                     );

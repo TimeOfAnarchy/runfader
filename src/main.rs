@@ -1,5 +1,7 @@
 mod catalog;
+mod connect;
 mod crossfade;
+mod demo;
 mod display;
 mod endpoints;
 mod environment;
@@ -11,6 +13,7 @@ mod logstore;
 mod logtools;
 mod maintenance;
 mod mcp;
+mod metrics;
 mod port_claims;
 mod recovery;
 mod services;
@@ -55,6 +58,13 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    #[command(hide = true)]
+    DemoProcess {
+        role: demo::Role,
+        port: std::num::NonZeroU16,
+    },
+    /// Configure a project-local MCP server for a trusted workspace.
+    Connect { client: connect::Client },
     /// Start a background command and return its run ID.
     Run {
         #[arg(long)]
@@ -75,6 +85,8 @@ enum Action {
         #[arg(long, conflicts_with = "target")]
         active_only: bool,
     },
+    /// Sample live process trees (CPU per logical core and resident memory).
+    Stats { target: Option<String> },
     /// Preview removal of older completed runs. Use --apply to remove them.
     Prune {
         #[arg(long, default_value_t = 100)]
@@ -85,7 +97,7 @@ enum Action {
         #[arg(long, requires = "apply")]
         ids_stdin: bool,
     },
-    /// List shared project tasks, optionally filtering their names.
+    /// List shared project tasks, optionally filtering by name or source.
     ListTasks {
         #[arg(long, default_value = "")]
         query: String,
@@ -254,9 +266,35 @@ fn execute() -> Result<()> {
         Actor::Human
     };
     let value = match cli.action {
+        Action::DemoProcess { role, port } => return demo::serve(role, port),
+        Action::Connect { client } => {
+            anyhow::ensure!(!cli.agent, "only developers can configure an agent");
+            let result = connect::connect(&project, client)?;
+            if !cli.json {
+                let action = if result["changed"] == true {
+                    "Configured"
+                } else {
+                    "Already configured"
+                };
+                println!(
+                    "{action} Runfader in {}",
+                    result["file"].as_str().unwrap_or_default()
+                );
+                return Ok(());
+            }
+            result
+        }
         Action::Mcp => return mcp::serve(project),
         Action::Supervise { id } => return project.supervise(&id),
         Action::Location => json!(lifecycle::display_path(&project.storage)),
+        Action::Stats { target } => {
+            let value = metrics::stats(&project, target.as_deref())?;
+            if !cli.json {
+                metrics::print(&value);
+                return Ok(());
+            }
+            value
+        }
         Action::Activity => {
             let rows = project.active_runs()?;
             json!(rows.iter().map(|r|json!({
@@ -450,6 +488,15 @@ fn print_result(value: &Value) -> Result<()> {
                     .map(|s| format!("  ({s})"))
                     .unwrap_or_default()
             );
+            if let Some(argv) = t["argv"].as_array() {
+                println!(
+                    "  {}",
+                    argv.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            }
         }
         return Ok(());
     }

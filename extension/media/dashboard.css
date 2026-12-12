@@ -30,6 +30,99 @@ body {
   color: var(--fg);
   font: 13px/1.45 var(--vscode-font-family, system-ui, sans-serif);
 }
+#projects {
+  max-width: min(60vw, 350px);
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--vscode-dropdown-background, var(--surface));
+  color: var(--vscode-dropdown-foreground, var(--fg));
+  font: inherit;
+}
+#projects option {
+  background: var(--bg);
+}
+#show-all {
+  flex: none;
+  padding: 4px 8px;
+  color: var(--vscode-textLink-foreground, var(--accent));
+  font-size: 12px;
+}
+.project-actions [disabled][title] {
+  cursor: help;
+}
+#guide {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 18px;
+  gap: 12px;
+  border: 1px solid color-mix(in srgb, var(--mint) 30%, var(--bg));
+  background: color-mix(in srgb, var(--mint) 5%, var(--bg));
+  border-radius: 10px;
+  margin-bottom: 12px;
+}
+#guide > div {
+  flex: 1 1 380px;
+}
+#progress {
+  color: var(--mint);
+  letter-spacing: 1.2px;
+  font-size: 11px;
+  font-weight: 600;
+}
+#step-hint {
+  color: var(--sub);
+  margin: 3px 0 0;
+}
+#resources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 24px;
+  margin: 14px 0;
+  font-variant-numeric: tabular-nums;
+}
+.meter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 220px;
+  max-width: 360px;
+}
+.meter div {
+  display: grid;
+  white-space: nowrap;
+}
+.meter small,
+.samples {
+  color: var(--sub);
+  font-size: 12px;
+}
+.meter strong {
+  font-weight: 600;
+  font-size: 16px;
+}
+.meter svg {
+  height: 34px;
+  flex: 1;
+  min-width: 0;
+  color: var(--mint);
+  border-bottom: 1px solid var(--line);
+}
+.meter.memory svg {
+  color: var(--purple);
+}
+.meter polyline {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  vector-effect: non-scaling-stroke;
+}
 main {
   max-width: 1520px;
   margin: auto;
@@ -189,6 +282,26 @@ header {
 #canvas {
   position: relative;
   margin: 0 auto;
+  min-width: 100%;
+}
+.lane {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  padding: 7px 16px;
+  background: var(--surface);
+  border-block: 1px solid var(--line);
+  font-weight: 600;
+}
+.lane span {
+  position: sticky;
+  left: 16px;
+  display: block;
+  width: fit-content;
+  max-width: min(calc(100vw - 70px), 100%);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
 }
 #wires,
 #cards {
@@ -221,7 +334,7 @@ header {
   display: flex;
   align-items: center;
   gap: 9px;
-  height: 50px;
+  height: 66px;
   padding: 7px 10px;
   border-radius: 8px;
   background: var(--bg);
@@ -269,6 +382,12 @@ header {
   display: flex;
   align-items: center;
   gap: 5px;
+}
+.copy .usage {
+  color: var(--mint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .dot {
   width: 6px;
@@ -374,7 +493,10 @@ h2 {
   min-width: 0;
   max-width: 100%;
 }
-#label, #description, #warning {
+#label,
+#description,
+#warning,
+#kind {
   overflow-wrap: anywhere;
 }
 #facts dd {

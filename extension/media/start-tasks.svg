@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="282" viewBox="0 0 600 282" fill="none">
+  <title>Tasks from four project files</title>
+  <rect x="1" y="1" width="598" height="280" rx="18" fill="#13171d" stroke="#39414c"/>
+  <g font-family="system-ui, sans-serif" font-size="16" fill="#e6eaf0">
+    <g font-family="Consolas, monospace" font-size="18">
+      <g transform="translate(32 26)">
+        <rect width="536" height="48" rx="7" fill="#1e252e"/>
+        <path d="M19 16L32 24L19 32Z" fill="#73dec2"/>
+        <text x="50" y="31">npm: dev</text>
+        <text x="512" y="31" text-anchor="end" fill="#a5acb5">package.json</text>
+      </g>
+      <g transform="translate(32 86)">
+        <rect width="536" height="48" rx="7" fill="#1e252e"/>
+        <path d="M19 16L32 24L19 32Z" fill="#73dec2"/>
+        <text x="50" y="31">python: cli</text>
+        <text x="512" y="31" text-anchor="end" fill="#a5acb5">pyproject.toml</text>
+      </g>
+      <g transform="translate(32 146)">
+        <rect width="536" height="48" rx="7" fill="#1e252e"/>
+        <path d="M19 16L32 24L19 32Z" fill="#73dec2"/>
+        <text x="50" y="31">make: build</text>
+        <text x="512" y="31" text-anchor="end" fill="#a5acb5">Makefile</text>
+      </g>
+      <g transform="translate(32 206)">
+        <rect width="536" height="48" rx="7" fill="#1e252e"/>
+        <path d="M19 16L32 24L19 32Z" fill="#73dec2"/>
+        <text x="50" y="31">compose: web</text>
+        <text x="512" y="31" text-anchor="end" fill="#a5acb5">compose.yaml</text>
+      </g>
+    </g>
+  </g>
+</svg>

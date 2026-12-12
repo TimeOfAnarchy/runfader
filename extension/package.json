@@ -2,7 +2,7 @@
   "name": "runfader",
   "displayName": "Runfader — Agent Task Console",
   "description": "See which dev servers and tasks your coding agents started. Read their logs and manage the same runs from VS Code, the CLI, or MCP.",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "icon": "media/runfader.png",
   "publisher": "timeofanarchy",
   "license": "MIT",
@@ -14,7 +14,7 @@
   "bugs": {
     "url": "https://github.com/TimeOfAnarchy/runfader/issues"
   },
-  "keywords": ["process manager", "MCP", "coding agents", "tasks", "dev servers"],
+  "keywords": ["process manager", "MCP", "Codex", "Claude Code", "tasks", "dev servers", "Docker Compose", "Makefile", "monitoring"],
   "engines": {
     "vscode": "^1.96.0"
   },
@@ -38,6 +38,36 @@
     }
   },
   "contributes": {
+    "walkthroughs": [
+      {
+        "id": "runfader.start",
+        "title": "%walk.title%",
+        "description": "%walk.description%",
+        "steps": [
+          {
+            "id": "demo",
+            "title": "%walk.demo%",
+            "description": "%walk.demoBody%",
+            "media": { "image": "media/start-demo.svg", "altText": "%walk.demo%" },
+            "completionEvents": ["onContext:runfader.demoCompleted"]
+          },
+          {
+            "id": "discover",
+            "title": "%walk.discover%",
+            "description": "%walk.discoverBody%",
+            "media": { "image": "media/start-tasks.svg", "altText": "%walk.discover%" },
+            "completionEvents": ["onCommand:runfader.pickTask"]
+          },
+          {
+            "id": "connect",
+            "title": "%walk.connect%",
+            "description": "%walk.connectBody%",
+            "media": { "image": "media/start-agents.svg", "altText": "%walk.connect%" },
+            "completionEvents": ["onContext:runfader.agentConnected"]
+          }
+        ]
+      }
+    ],
     "jsonValidation": [
       {
         "fileMatch": "runfader.json",
@@ -75,10 +105,16 @@
     "viewsWelcome": [
       {
         "view": "runfader.runs",
-        "contents": "No managed runs in this workspace.\n[Run a command](command:runfader.run)\n[Copy agent configuration](command:runfader.mcp)"
+        "contents": "%walk.welcome%"
       }
     ],
     "commands": [
+      { "command": "runfader.mapAll", "title": "%runfader.mapAll%", "category": "Runfader", "icon": "$(type-hierarchy)" },
+      { "command": "runfader.getStarted", "title": "%runfader.getStarted%", "category": "Runfader", "icon": "$(book)" },
+      { "command": "runfader.demo", "title": "%runfader.demo%", "category": "Runfader", "icon": "$(beaker)" },
+      { "command": "runfader.connect", "title": "%runfader.connect%", "category": "Runfader", "icon": "$(plug)" },
+      { "command": "runfader.connectCodex", "title": "%runfader.connectCodex%", "category": "Runfader" },
+      { "command": "runfader.connectClaude", "title": "%runfader.connectClaude%", "category": "Runfader" },
       { "command": "runfader.explain", "title": "%runfader.explain%", "category": "Runfader", "icon": "$(info)" },
       { "command": "runfader.doctor", "title": "%runfader.doctor%", "category": "Runfader", "icon": "$(pulse)" },
       { "command": "runfader.adopt", "title": "%runfader.adopt%", "category": "Runfader", "icon": "$(person)" },
@@ -194,6 +230,11 @@
     ],
     "menus": {
       "view/title": [
+        { "command": "runfader.mapAll", "when": "view == runfader.runs", "group": "explore@0" },
+        { "command": "runfader.getStarted", "when": "view == runfader.runs", "group": "explore@1" },
+        { "command": "runfader.demo", "when": "view == runfader.runs", "group": "explore@2" },
+        { "command": "runfader.connectCodex", "when": "view == runfader.runs", "group": "agents@1" },
+        { "command": "runfader.connectClaude", "when": "view == runfader.runs", "group": "agents@2" },
         { "command": "runfader.doctor", "when": "view == runfader.runs", "group": "actions@5" },
         { "command": "runfader.stopSession", "when": "view == runfader.runs", "group": "actions@6" },
         {

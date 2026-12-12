@@ -148,6 +148,10 @@ impl LiveProcess {
     }
 
     pub fn start(&self) -> Result<u64> {
+        Ok(self.times()?.0)
+    }
+
+    fn times(&self) -> Result<(u64, u64)> {
         use windows::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
         let (mut born, mut exit, mut kernel, mut user) = (
             FILETIME::default(),
@@ -156,7 +160,30 @@ impl LiveProcess {
             FILETIME::default(),
         );
         unsafe { GetProcessTimes(self.handle(), &mut born, &mut exit, &mut kernel, &mut user) }?;
-        Ok((u64::from(born.dwHighDateTime) << 32) | u64::from(born.dwLowDateTime))
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        Ok((
+            ticks(born),
+            ticks(kernel)
+                .saturating_add(ticks(user))
+                .saturating_mul(100),
+        ))
+    }
+
+    pub(crate) fn counters(&self) -> Result<(u64, crate::metrics::Counter)> {
+        use windows::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        let (start, cpu_ns) = self.times()?;
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: size,
+            ..Default::default()
+        };
+        let rss = unsafe { K32GetProcessMemoryInfo(self.handle(), &mut counters, size) }
+            .as_bool()
+            .then_some(counters.WorkingSetSize as u64);
+        anyhow::ensure!(self.alive()?, "process exited while sampling");
+        Ok((start, crate::metrics::Counter { cpu_ns, rss }))
     }
 
     fn in_job(&self, job: HANDLE) -> bool {
@@ -172,23 +199,32 @@ pub fn identity(pid: u32) -> Result<Option<u64>> {
         .transpose()
 }
 
+pub(crate) struct Members {
+    pub processes: Vec<(u32, LiveProcess)>,
+    pub partial: bool,
+}
+
 pub(crate) fn members(
     dir: &Path,
     supervisor_pid: u32,
     supervisor: &LiveProcess,
-) -> Result<Vec<(u32, LiveProcess)>> {
+) -> Result<Members> {
     use windows::Win32::System::{JobObjects::OpenJobObjectW, SystemServices::JOB_OBJECT_QUERY};
     let job = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, false, &job_name(dir)) }?;
     let _job_owner = unsafe { OwnedHandle::from_raw_handle(job.0) };
     anyhow::ensure!(supervisor.in_job(job), "unexpected supervisor job");
-    Ok(member_pids(job)?
+    let mut processes = Vec::new();
+    let mut partial = false;
+    for pid in member_pids(job)?
         .into_iter()
         .filter(|&pid| pid != supervisor_pid)
-        .filter_map(|pid| {
-            let process = LiveProcess::open(pid).ok()??;
-            process.in_job(job).then_some((pid, process))
-        })
-        .collect())
+    {
+        match LiveProcess::open(pid) {
+            Ok(Some(process)) if process.in_job(job) => processes.push((pid, process)),
+            _ => partial = true,
+        }
+    }
+    Ok(Members { processes, partial })
 }
 
 fn member_pids(job: HANDLE) -> Result<Vec<u32>> {

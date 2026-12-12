@@ -1,37 +1,37 @@
 # Runfader
 
-[Install in VS Code (Windows x64)](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) · [Download the CLI](https://github.com/TimeOfAnarchy/runfader/releases/latest) · [Connect an agent](#connect-a-coding-agent) · [Reference](docs/reference.md)
+[Install in VS Code](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) · [Download the CLI](https://github.com/TimeOfAnarchy/runfader/releases/latest) · [Connect an agent](#connect-a-coding-agent) · [Reference](docs/reference.md)
 
 Runfader is a local process manager for VS Code and coding agents. When Codex or Claude Code starts a dev server through Runfader, you can see which session started it, why it's running, and what it's printing. You can stop it from the sidebar or take it over to keep it running after the agent disconnects.
 
 ## Try it in VS Code
 
-On Windows x64, open **Extensions** (`Ctrl+Shift+X`), search for `Runfader`, and install **Runfader — Agent Task Console** by **TimeOfAnarchy**. You can also install it from a terminal.
+Open **Extensions** (`Ctrl+Shift+X`), search for `Runfader`, and install **Runfader — Agent Task Console** by **TimeOfAnarchy**. You can also install the published version from a terminal.
 
 ```sh
 code --install-extension timeofanarchy.runfader
 ```
 
-The extension includes the executable. Open a trusted project folder and select **Runfader** in the Activity Bar.
+Version 0.13 adds Linux x64 alongside Windows x64. If the store doesn't offer 0.13 for your platform yet, use **Extensions: Install from VSIX…** with the matching `linux-x64` or `win32-x64` package from [Releases](https://github.com/TimeOfAnarchy/runfader/releases) or [build it locally](docs/reference.md#build-from-source). Each VSIX includes the native executable.
 
-1. Choose **Run a task…** and pick an existing task from `.vscode/tasks.json` or select **Enter a shell command…**.
-2. Select the run to read its log, or open **Process map** to see what's running.
+1. Run **Runfader: Get Started** from the Command Palette. **Try the Live Demo** starts a web preview and a worker in a temporary project. Stop one group, then check that the other group still has the same server. Close the demo to clean up.
+2. Open a trusted project folder and select **Runfader** in the Activity Bar. **Run a task…** lists VS Code tasks, package scripts, Python entry points, Makefile targets and Docker Compose services. [See how discovery works](docs/reference.md#automatic-task-discovery).
+3. Select a run to read its log. Open **Process map** to see its dependencies, CPU usage and memory. Choose **All projects** to see services in your other VS Code windows too.
 
 Want to keep the preview after the agent disconnects? [Watch how **Take over** works (18-second GIF)](docs/runfader-take-over.gif).
 
-![Runfader process map for a checkout project. The dev stack contains a web preview, an API, and a queue worker. The selected worker shows which agent session started it and why.](docs/process-map.png)
-
-For manual installation, download the Windows x64 `.vsix` from the [latest GitHub release](https://github.com/TimeOfAnarchy/runfader/releases/latest) and run **Extensions: Install from VSIX…** in the Command Palette.
+![Two example projects in the Runfader process map. The selected checkout API shows live CPU and memory charts, its agent session and the reason it started.](docs/all-projects.png)
 
 ## Try it from a shell
 
-The release includes standalone CLI archives for Windows x64 and Linux x86-64 (glibc 2.39 or newer). Extract the archive and put `runfader` on your PATH. The CLI and MCP server both work with VS Code closed.
+Standalone CLI archives are available for Windows x64 and Linux x86-64 with glibc. Check the release notes for the minimum glibc version. Extract the archive and put `runfader` on your PATH. The CLI and MCP server both work with VS Code closed.
 
 For a quick test, open a project folder with Python on your PATH and port 8000 free. This serves the current directory on loopback until you stop it.
 
 ```sh
 runfader run --name preview -- python -m http.server 8000 --bind 127.0.0.1
 runfader ps preview
+runfader stats preview
 runfader stop preview
 ```
 
@@ -39,7 +39,20 @@ runfader stop preview
 
 The VS Code extension, Rust CLI, and Model Context Protocol (MCP) server share one task catalog per project. You can start a task in the editor and ask Codex or Claude Code to check why it failed. Both see the same run ID and output.
 
-In VS Code, run **Runfader: Copy MCP Configuration** to get the paths for the current workspace. For a client that accepts stdio MCP servers, launch the Runfader executable with `--project <workspace> mcp`.
+In a trusted project, choose the command for your client. If you have several folders open, select the one the agent will use.
+
+| VS Code command | CLI equivalent | Project file |
+| --- | --- | --- |
+| **Runfader: Connect Codex** | `runfader connect codex` | `.codex/config.toml` |
+| **Runfader: Connect Claude Code** | `runfader connect claude` | `.mcp.json` |
+
+Reopen the client in that project and approve the server if prompted. Both files contain absolute paths for this machine. Review them before committing. Connecting again after an upgrade updates the Runfader executable used by the client. [Setup details and conflict handling](docs/reference.md#agents)
+
+Try asking your agent *“What tasks can I run here? Start the web preview and tell me which port it opens.”* The agent can look up the task, record why it's starting it, and wait for a port or a log line. If the process exits early, it can read just the last few lines.
+
+### Manual setup
+
+For other stdio clients, **Runfader: Copy MCP Configuration** copies the JSON definition. You can also launch the executable with `--project <workspace> mcp`.
 
 For **Codex**, put the following in the trusted project's `.codex/config.toml` and replace both paths. On Windows, forward slashes work and the executable name ends in `.exe`.
 
@@ -55,10 +68,9 @@ For **Claude Code**, run this once from the project folder, using the same two p
 claude mcp add --transport stdio runfader -- "/absolute/path/to/runfader" --project "/absolute/path/to/project" mcp
 ```
 
-Try asking your agent *“What tasks can I run here? Start the web preview and tell me which port it opens.”* The agent can look up the task, record why it's starting it, and wait for a port or a log line. If the process exits early, it can read just the last few lines.
-
 ## Working with several agents
 
+- **Find a busy process.** Choose **Runfader: Open All Projects Map** to compare projects in the same VS Code profile on one host. Select a service to see its [live CPU and RAM charts](docs/reference.md#cpu-and-memory).
 - **Keep a server running.** Pin it in the sidebar. Agents can still inspect it and read its logs. A pin protects it from agent stops and restarts.
 - **Clean up after a session.** Ask an agent to use `stop_with_session` for a temporary preview, or use **Stop Agent Runs** to stop unpinned agent processes in the project.
 - **Bring up a stack.** Define services and dependencies in `runfader.json`. The process map shows their launch order and which services are running. [Services and dependencies](docs/reference.md#groups-and-dependencies)

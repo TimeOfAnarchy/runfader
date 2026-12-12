@@ -1240,3 +1240,156 @@ test('MCP temporary runs never automatically retry a failed child', async (t) =>
   assert.equal(done.status, 'failed');
   assert.equal(done.recovery, undefined);
 });
+
+test('discovery is passive, shared by MCP and CLI, and keeps explicit tasks and services', async (t) => {
+  const f = await fixture(t);
+  const agent = mcp(t, f);
+  await agent.init();
+  const put = (name, data) =>
+    fs.writeFile(path.join(f.root, name), typeof data === 'string' ? data : JSON.stringify(data));
+  await fs.mkdir(path.join(f.root, '.vscode'));
+  await put('.vscode/tasks.json', {
+    tasks: [{ type: 'process', command: process.execPath, args: ['-v'], label: 'npm: covered' }],
+  });
+  await put('runfader.json', { services: { web: { argv: idle } } });
+  await put('runfader.map.json', { nodes: { web: { task: 'npm: start' } } });
+  await put('package.json', {
+    scripts: {
+      'dev:ui': 'node -v',
+      covered: 'exit 2',
+      start: 'exit 3',
+      '--help': 'echo ignored',
+      'a&b': 'echo ignored',
+    },
+  });
+  await put(
+    'pyproject.toml',
+    '[project.scripts]\nhello = "app:main"\n[tool.poetry.scripts]\ncli = "app:run"\n[tool.poe.tasks]\ncheck = "pytest"',
+  );
+  await put(
+    'Makefile',
+    'DANGER := $(shell touch DONT_RUN)\n.PHONY: clean\nall build: deps\n\t@echo ignored: label\n%.o: %.c\n.SECONDARY:\n',
+  );
+  await put(
+    'compose.yaml',
+    'name: example\nservices:\n  web: &common\n    image: nginx\n  "worker":\n    <<: *common\n    command: echo hello\n',
+  );
+  await put('compose.override.yml', 'services: { db: {image: postgres} }');
+  const page = await f.call('list-tasks');
+  const { tasks } = page;
+  assert.equal(page.warning, undefined);
+  assert.deepEqual((await agent.tool('list_tasks', {})).tasks, tasks);
+  const find = (name) => tasks.find((t) => t.name === name);
+  assert.equal(find('npm: covered').source, 'tasks.json');
+  assert.equal(find('npm: start').service, 'web');
+  assert.equal(find('npm: dev:ui').source, 'package.json');
+  assert.equal(find('npm: --help'), undefined);
+  assert.equal(find('npm: a&b'), undefined);
+  assert.deepEqual(find('python: hello').argv.slice(-3), ['hello', 'app', 'main']);
+  assert.deepEqual(find('poetry: cli').argv, ['poetry', 'run', 'cli']);
+  assert.deepEqual(find('poe: check').argv, ['poe', 'check']);
+  assert.deepEqual(
+    tasks.filter((t) => t.name.startsWith('make: ')).map((t) => t.name),
+    ['make: all', 'make: build', 'make: clean'],
+  );
+  for (const id of ['worker', 'web', 'db'])
+    assert.deepEqual(find('compose: ' + id).argv, [
+      'docker',
+      'compose',
+      '-f',
+      'compose.yaml',
+      '-f',
+      'compose.override.yml',
+      'up',
+      id,
+    ]);
+  assert.equal((await f.call('list-tasks', '--query', 'pyproject.toml')).total, 3);
+  assert.deepEqual(await f.call('ps'), []);
+  await assert.rejects(fs.access(path.join(f.root, 'DONT_RUN')));
+  await put('package.json', { packageManager: 'pnpm@9.0.0', scripts: { build: 'echo hello' } });
+  assert.ok((await f.call('list-tasks')).tasks.some((t) => t.name === 'pnpm: build'));
+});
+test('discovered commands run in the project root and expose logs through MCP', async (t) => {
+  const f = await fixture(t),
+    agent = mcp(t, f);
+  await agent.init();
+  await fs.writeFile(
+    path.join(f.root, 'package.json'),
+    JSON.stringify({ scripts: { smoke: 'node smoke.cjs' } }),
+  );
+  await fs.writeFile(path.join(f.root, 'smoke.cjs'), "console.log('package-ok')");
+  await fs.writeFile(
+    path.join(f.root, 'pyproject.toml'),
+    '[project.scripts]\nhello = "app:main"\n',
+  );
+  await fs.mkdir(path.join(f.root, 'src'));
+  await fs.writeFile(path.join(f.root, 'src', 'app.py'), "def main():\n    print('python-ok')\n");
+  await fs.writeFile(path.join(f.root, 'Makefile'), 'verify:\n\t@echo make-ok\n');
+  const cases = [
+    ['npm: smoke', 'package-ok'],
+    ['python: hello', 'python-ok'],
+  ];
+  if (process.platform === 'linux') cases.push(['make: verify', 'make-ok']);
+  for (const [name, marker] of cases) {
+    const {
+      runs: [r],
+    } = await agent.tool('run_task', { name });
+    const done = await f.call('wait', r.id, '--timeout', '6');
+    const text = (await f.call('logs', r.id)).text;
+    assert.equal(done.exit_code, 0, text);
+    assert.ok(text.includes(marker), text);
+  }
+});
+test('discovery isolates parse failures without echoing private manifest contents', async (t) => {
+  const f = await fixture(t);
+  await fs.writeFile(path.join(f.root, 'pyproject.toml'), '[broken-private-token');
+  await fs.writeFile(path.join(f.root, 'package.json'), '{bad');
+  await fs.writeFile(path.join(f.root, 'docker-compose.yml'), 'services: [');
+  await fs.writeFile(path.join(f.root, 'Makefile'), 'help:\n\t@echo hello\n');
+  const result = await f.call('list-tasks');
+  assert.match(result.warning, /package.json/);
+  assert.match(result.warning, /pyproject.toml/);
+  assert.match(result.warning, /Compose/);
+  assert.doesNotMatch(result.warning, /private-token/);
+  assert.equal(result.tasks[0].name, 'make: help');
+});
+
+test(
+  'stats samples the verified process tree without counting the supervisor, excludes history and respects IDs',
+  { skip: !['win32', 'linux'].includes(process.platform) },
+  async (t) => {
+    const f = await fixture(t);
+    const agent = mcp(t, f);
+    await agent.init();
+    assert.deepEqual((await f.call('stats')).runs, []);
+    const hog =
+      "global.data=Buffer.alloc(24*1024*1024, 3);console.log('child-ready');const until=Date.now()+15000;while(Date.now()<until){Math.sqrt(Date.now())}";
+    const parent =
+      "require('child_process').spawn(process.execPath,['-e'," +
+      JSON.stringify(hog) +
+      "],{stdio:'inherit'});setTimeout(()=>{},18000)";
+    const busy = await f.call('run', '--name', 'api', '--', process.execPath, '-e', parent);
+    const quiet = await f.call('run', '--name', 'web', '--', ...idle);
+    await output(f.call, busy.id, /child-ready/);
+    const stats = await agent.tool('stats', {});
+    assert.ok(stats.sample_ms >= 200 && stats.sample_ms < 5000);
+    const api = stats.runs.find((r) => r.id === busy.id);
+    assert.equal(api.processes, 2);
+    assert.equal(api.pid, busy.pid);
+    assert.ok(api.cpu_percent > 0, JSON.stringify(api));
+    assert.ok(api.rss_bytes > 24 * 1024 * 1024, JSON.stringify(api));
+    assert.equal(stats.runs.find((r) => r.id === quiet.id).processes, 1);
+    const single = await f.call('stats', 'api');
+    assert.equal(single.runs.length, 1);
+    assert.equal(single.runs[0].id, busy.id);
+    await f.call('stop', busy.id, '--force');
+    const done = await agent.tool('stats', { target: busy.id });
+    assert.equal(done.runs[0].cpu_percent, null);
+    assert.equal(done.runs[0].rss_bytes, null);
+    assert.deepEqual(
+      (await f.call('stats')).runs.map((r) => r.id),
+      [quiet.id],
+    );
+    await assert.rejects(agent.tool('stats', { target: 'unknown' }));
+  },
+);

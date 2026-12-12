@@ -4,9 +4,11 @@
 
 ## VS Code sidebar
 
-On Windows x64, [install Runfader from the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) or run `code --install-extension timeofanarchy.runfader`. The [quick start](../README.md#try-it-in-vs-code) also covers manual installation from a VSIX.
+[Install Runfader from the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) or run `code --install-extension timeofanarchy.runfader`. Version 0.13 supports Windows x64 and Linux x64 with glibc. Use the VSIX for the host that runs the workspace extension. For example, a WSL workspace needs the Linux binary and the project's tools inside WSL. The [quick start](../README.md#try-it-in-vs-code) covers manual installation.
 
-Open a trusted project folder and select **Runfader** in the Activity Bar. **Run a task…** lists workspace tasks, detected provider tasks, named services and a shell command entry. Pick a task to run it under the native supervisor. **Process map** opens the live graph. Select a node to see who launched it, follow its output, restart it or stop it. The sidebar keeps previous generations and their logs.
+**Runfader: Get Started** opens a walkthrough. Choose **Try the Live Demo** to open a private temporary project without writing to your workspace. Start Dev stack, share its web preview with Review and inspect the shutdown plan. Applying it stops the worker. Check the original preview PID and its HTTP health endpoint, then stop Review. You can cancel the plan and repeat the step. Closing the demo tab stops its runs and removes its temporary project. Both processes also expire after ten minutes in case the editor exits unexpectedly.
+
+Open a trusted project folder and select **Runfader** in the Activity Bar. **Run a task…** lists workspace tasks, detected provider tasks, named services, discovered scripts and a shell command entry. Pick a task to run it under the native supervisor. **Process map** opens the live graph. Select a node to see who launched it, follow its output, restart it or stop it. The sidebar keeps previous generations and their logs.
 
 **Current runs** shows live processes. **Run history** groups past runs by task, newest first. Expand a task to see when each run ended and open its own log. Failed runs show their exit code inline. For a stopped run, hover over the row to see its recorded exit code. The trash button beside **Run history** previews how many runs and logs can be deleted from that project.
 
@@ -46,9 +48,34 @@ runfader stop heartbeat
 
 `run` takes literal executable arguments after `--`. Use an explicit shell when shell syntax is needed. A repeated launch with the same active name, working directory and arguments returns the existing run. The default project is the nearest ancestor containing `runfader.json` or `.git`, otherwise the working directory. Pass `--project PATH` to select an explicit root. Use the same root in all clients.
 
+## Automatic task discovery
+
+Open **Run a task…**, use `runfader list-tasks` or call MCP `list_tasks`. The catalog reads these declarations in the selected project root on each request. It can do so with VS Code closed. Searching by file name also works, for example `runfader list-tasks --query pyproject.toml`.
+
+| Declaration | Example label | How it runs |
+| --- | --- | --- |
+| `package.json` scripts | `npm: dev` | `npm run dev`. Runfader checks `packageManager`, then pnpm, Yarn and Bun lockfiles, with npm as the fallback. |
+| `pyproject.toml` under `[project.scripts]` | `python: serve` | Calls a `module:function` entry point from the project or `src`. Prefers `.venv`, then `venv`, then `python` on Windows or `python3` on Linux. |
+| Python tool declarations | `poetry: lint`, `poe: check` | Runs the declared Poetry, PDM, Poe, Taskipy or default Hatch environment task with its own tool. |
+| `GNUmakefile`, `makefile` or `Makefile` | `make: test` | Runs `make -f Makefile test` with the detected file. Static targets and `.PHONY` names are supported. Expansion, includes and pattern rules are skipped. |
+| `compose.yaml`, `compose.yml`, `docker-compose.yaml` or `docker-compose.yml` | `compose: web` | Runs foreground `docker compose -f compose.yaml up web` with the detected file and a matching override when present. |
+
+Discovery reads regular files up to 2 MiB each. It never evaluates Make expressions, imports Python modules or runs package managers to enumerate these declarations. A malformed source adds a warning while other sources remain available. Explicit Runfader services, task aliases and `.vscode/tasks.json` entries take priority over a discovered label. Only literal task names are included. Define a VS Code task or service for unusual names and dynamic commands.
+
+Review the command and project before starting a task. For example, `runfader run-task "npm: dev"` runs project code and requires the package manager on the host. A Compose task can start dependent services. Its tracked process is the Compose client. Containers belong to the Docker daemon and may outlive that client. Check their state with Docker before removing a stack.
+
 ## Agents
 
-The VS Code extension registers a local MCP server per trusted workspace folder on editors with the MCP provider API. For standalone agents, **Runfader: Copy MCP Configuration** copies a stdio server definition with the installed binary and workspace paths. For clients with another config format, use the same command and arguments:
+The VS Code extension registers a local MCP server per trusted workspace folder on editors with the MCP provider API. For external clients, run **Runfader: Connect Codex** or **Runfader: Connect Claude Code**. The CLI equivalents are `runfader connect codex` and `runfader connect claude` in the project root. Supply `--project PATH` if you need to choose a different root. This is a developer action.
+
+- **Codex** reads `[mcp_servers.runfader]` in the trusted project's `.codex/config.toml`. Reopen Codex in that project. [Codex project configuration](https://developers.openai.com/codex/config-basic/)
+- **Claude Code** reads `mcpServers.runfader` in the project's `.mcp.json`. Restart Claude Code and approve the project server when asked. [Claude Code project scope](https://code.claude.com/docs/en/mcp#project-scope)
+
+Both commands preserve unrelated settings. Save any pending edits first. On a conflict, review the existing `runfader` entry or use manual setup. The connector refuses malformed configuration and symbolic links to the config file. It leaves global client settings and trust decisions alone. Review the absolute paths before sharing project configuration through Git.
+
+Runfader verifies and stores a copy of the executable under `mcp-bin/<sha256>` in the local state directory. This keeps the server available when the editor replaces its extension folder. Connect again to select the new binary after upgrading. Repeating setup with the same version and configuration leaves the file unchanged. Use the same state directory in all clients when overriding `RUNFADER_STATE_DIR`.
+
+**Runfader: Copy MCP Configuration** copies a stdio definition with the installed extension binary and workspace paths. For other clients, use the same command and arguments.
 
 ~~~text
 command = /absolute/path/to/runfader
@@ -167,7 +194,23 @@ In `ps`, `reserved_ports` shows the run's declaration and `ports` shows its obse
 
 Open **Process map** in VS Code, call MCP `map` with `{}`, or run `runfader graph --json` to read the same native snapshot. Each dependency edge points from a service or group to its prerequisite. Follow a node's `run.id` when requesting logs or controlling that generation. A map works without an open editor or a manifest.
 
+Choose **All projects** on a project map or run **Runfader: Open All Projects Map**. The combined view groups folders into separate rows, including trusted folders open in other windows with Runfader on the same host, VS Code profile and local state directory. Use the project selector to focus on one folder. Duplicate names include paths. Node actions use the selected folder and run ID. **Stop agent runs** always targets one project. Use the project's own window to connect an agent or pick a new task.
+
+Open folders are announced in the extension's local profile storage and checked over loopback. A closed window drops out of the combined map. Its persistent services continue running. Reopen that folder to manage them again. CLI and MCP maps stay scoped to their project.
+
+### CPU and memory
+
+The sidebar and map sample active processes about every 2.4 seconds while visible. Select a process on the map for the latest 24 samples. The charts stay in memory. A new run or PID starts a fresh chart.
+
+Use `runfader stats` for all active runs in one project or `runfader --json stats api` to inspect one name or run ID. MCP `stats` accepts `{}` or `{"target":"RUN_ID"}`. One request takes two readings about 250 ms apart.
+
+- `cpu_percent` sums user and kernel CPU time across the managed process tree. 100% means one logical CPU. A multi-threaded service can exceed 100%.
+- `rss_bytes` sums resident memory on Linux or working sets on Windows. Shared pages can be counted more than once. `processes` is the number of observed members. The Runfader supervisor is excluded.
+- `partial: true` or **≈** marks an incomplete sample, for example when a child exits between readings. Missing counters appear as `null` or a dash. Docker container memory is outside the Compose client's process tree.
+
 The diagram uses the dependency graph from `runfader.json` and current supervisor records. Solid connections lead from a group or service on the left to its dependencies on the right. Group counts include its distinct running processes. Running indicates process liveness. Standalone active runs appear alongside the manifest. History is available in the sidebar.
+
+[See an example of a single project's dependencies and runtime links.](process-map.png)
 
 An agent or developer can add an optional `runfader.map.json` beside the manifest. Each node key is a service or group ID. A task alias routes the exact picker label through the same named service. Dashed links describe a runtime relationship such as a worker calling an API. They have no effect on launch order. The editor reloads both files on save.
 
@@ -223,11 +266,26 @@ An unresponsive state file does not override the shutdown deadline or skip the s
 
 ## Build from source
 
-For the standalone CLI and MCP server on Linux, install stable Rust and a C linker, then run `cargo build --release --locked` in the repository root. The executable is `target/release/runfader`.
+### Linux x64
+
+Install stable Rust and a C linker. Building just the CLI and MCP server requires `cargo build --release --locked` in the repository root. The executable is `target/release/runfader`. For the extension and tests use Node.js 22 or newer, npm, Python 3 and GNU Make.
+
+~~~sh
+cargo build --release --locked
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+node --test tests/*.test.cjs
+bash scripts/package-linux.sh dist/linux
+~~~
+
+The script writes a `linux-x64` VSIX and a standalone tar archive. Choose a fresh output directory for each build. The required glibc version depends on the build toolchain. Build against the oldest glibc you intend to support and verify the resulting executable on that runtime.
+
+For an extension host check, unpack the VSIX with executable permissions preserved. Run `node scripts/test-platform.cjs /path/to/VSCode-linux-x64/code /path/to/unpacked/extension` in a graphical session or under Xvfb. The test uses an isolated profile, temporary workspace folders and private process storage. On Windows, pass the path to `Code.exe` and the unpacked Windows extension.
 
 ### Windows x64
 
-With stable Rust (MSVC target), Visual Studio C++ build tools and Node.js 22 available:
+Install stable Rust (MSVC target), Visual Studio C++ build tools, Node.js 22 or newer, npm, Python and VS Code with the `code` command on PATH.
 
 ~~~powershell
 cargo build --release --locked

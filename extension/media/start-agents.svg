@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="282" viewBox="0 0 600 282" fill="none">
+  <title>Connect either client to Runfader</title>
+  <rect x="1" y="1" width="598" height="280" rx="18" fill="#13171d" stroke="#39414c"/>
+  <g font-family="system-ui, sans-serif" font-size="16" fill="#e6eaf0">
+    <path d="M244 77C300 77 290 139 352 139M244 201C300 201 290 139 352 139" stroke="#657384" stroke-width="2.5"/>
+    <g transform="translate(34 39)">
+      <rect width="210" height="76" rx="10" fill="#1e252e" stroke="#424c58"/>
+      <circle cx="23" cy="24" r="5" fill="#bda7f6"/>
+      <text x="39" y="30" font-weight="600">Codex</text>
+      <text x="39" y="54" font-size="14" fill="#bda7f6">.codex/config.toml</text>
+    </g>
+    <g transform="translate(34 163)">
+      <rect width="210" height="76" rx="10" fill="#1e252e" stroke="#424c58"/>
+      <circle cx="23" cy="24" r="5" fill="#bda7f6"/>
+      <text x="39" y="30" font-weight="600">Claude Code</text>
+      <text x="39" y="54" font-size="14" fill="#bda7f6">.mcp.json</text>
+    </g>
+    <g transform="translate(352 101)">
+      <rect width="210" height="76" rx="10" fill="#1e252e" stroke="#424c58"/>
+      <circle cx="23" cy="24" r="5" fill="#73dec2"/>
+      <text x="39" y="30" font-weight="600">Runfader</text>
+      <text x="39" y="54" font-size="14" fill="#73dec2">MCP · stdio</text>
+    </g>
+  </g>
+</svg>

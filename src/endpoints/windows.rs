@@ -15,11 +15,42 @@ fn live_owner(pid: u32, start: u64) -> Option<LiveProcess> {
     (process.start().ok()? == start).then_some(process)
 }
 
-fn job_owners(project: &Project, run: &Run) -> Option<(LiveProcess, Vec<(u32, LiveProcess)>)> {
+fn job_owners(project: &Project, run: &Run) -> Option<(LiveProcess, windows_job::Members)> {
     let scope = Scope::read(project, run)?;
     let supervisor = live_owner(scope.pid, scope.start)?;
     let members = windows_job::members(&project.dir(&run.id).ok()?, scope.pid, &supervisor).ok()?;
     Some((supervisor, members))
+}
+
+pub(crate) fn sample(project: &Project, runs: &[Run]) -> Vec<crate::metrics::Tree> {
+    runs.iter()
+        .map(|run| {
+            let mut tree = crate::metrics::Tree::default();
+            if !run.active() || run.pid.is_none() {
+                return tree;
+            }
+            if let Some((supervisor, members)) = job_owners(project, run) {
+                tree.partial = members.partial;
+                for (pid, process) in members.processes {
+                    if let Ok((start, counter)) = process.counters() {
+                        tree.members.insert((pid, start), counter);
+                    } else {
+                        tree.partial = true;
+                    }
+                }
+                if !supervisor.alive().unwrap_or(false) {
+                    return Default::default();
+                }
+            } else if let (Some(pid), Some(start)) = (run.pid, run.process_start)
+                && let Some(process) = live_owner(pid, start)
+                && let Ok((_, counter)) = process.counters()
+            {
+                tree.partial = true;
+                tree.members.insert((pid, start), counter);
+            }
+            tree
+        })
+        .collect()
 }
 
 pub(super) fn ports(project: &Project, runs: &[Run], exclusive: Option<u16>) -> Ports {
@@ -28,7 +59,7 @@ pub(super) fn ports(project: &Project, runs: &[Run], exclusive: Option<u16>) -> 
     for (row, run) in runs.iter().enumerate().filter(|(_, run)| run.active()) {
         if let Some((supervisor, members)) = job_owners(project, run) {
             supervisors.insert(row, supervisor);
-            for (pid, process) in members {
+            for (pid, process) in members.processes {
                 owners.entry(pid).or_default().push((row, process));
             }
         } else if let (Some(pid), Some(start)) = (run.pid, run.process_start)

@@ -243,6 +243,22 @@ impl<'a> Resolver<'a> {
             !dependency || entry.service.is_none(),
             "use a Runfader group to depend on managed service {label}"
         );
+        if let Some(argv) = &entry.discovered {
+            // These are literal arguments from a manifest, not VS Code
+            // expressions. They must not inherit tasks.json shell or cwd.
+            nodes.insert(
+                label.into(),
+                Step {
+                    argv: argv.clone(),
+                    cwd: PathBuf::from(&self.root),
+                    env: BTreeMap::new(),
+                    deps: Vec::new(),
+                    sequence: false,
+                },
+            );
+            visiting.remove(label);
+            return Ok(());
+        }
         let c = &entry.config;
         ensure!(
             !dependency || c["isBackground"] != true,
