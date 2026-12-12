@@ -1,10 +1,12 @@
-//! Self-contained processes for the interactive VS Code walkthrough. The
-//! example does not need a runtime on PATH or serve any files from disk.
-use anyhow::Result;
+//! Self-contained examples for the editor and terminal. The preview never
+//! serves files from the user's workspace.
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
+    io::{self, IsTerminal, Read, Write},
     net::{TcpListener, TcpStream},
     num::NonZeroU16,
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -88,4 +90,86 @@ fn respond(mut stream: TcpStream) -> Result<()> {
         body.len()
     )?;
     Ok(())
+}
+
+pub fn dashboard(once: bool) -> Result<()> {
+    ensure!(
+        once || (io::stdin().is_terminal() && io::stdout().is_terminal()),
+        "use 'runfader tui --demo --once' outside an interactive terminal"
+    );
+    let temp = tempfile::Builder::new().prefix("runfader-tui-").tempdir()?;
+    let root = temp.path().join("demo");
+    std::fs::create_dir(&root)?;
+    let binary = crate::lifecycle::display_path(&std::env::current_exe()?);
+    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    let command = |role: &str| json!([binary, "demo-process", role, port.to_string()]);
+    let config = json!({"services":{
+        "dev":{"depends_on":["worker"]},
+        "review":{"depends_on":["preview"]},
+        "worker":{"argv":command("worker"),"depends_on":["preview"]},
+        "preview":{"argv":command("preview"),"ready_tcp":port,"ready_http":{"path":"/health"}}
+    }});
+    std::fs::write(root.join("runfader.json"), serde_json::to_vec(&config)?)?;
+    // Give the whole child process tree its own state without changing the
+    // environment in the parent, including when a user set RUNFADER_STATE_DIR.
+    let child = || {
+        let mut cmd = Command::new(&binary);
+        cmd.current_dir(&root)
+            .arg("--project")
+            .arg(&root)
+            .env("RUNFADER_STATE_DIR", temp.path().join("state"));
+        cmd
+    };
+    let cli = |args: &[&str]| -> Result<Value> {
+        let out = child().arg("--json").args(args).output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+    let session = (|| -> Result<()> {
+        cli(&[
+            "--agent",
+            "--session",
+            "demo",
+            "--reason",
+            "Try a shared preview",
+            "up",
+            "dev",
+        ])?;
+        cli(&["up", "review"])?;
+        let mut cmd = child();
+        cmd.env("RUNFADER_TUI_EXAMPLE", "1").arg("tui");
+        if once {
+            cmd.arg("--once");
+        }
+        ensure!(
+            cmd.status()?.success(),
+            "demo dashboard exited unexpectedly"
+        );
+        Ok(())
+    })();
+    let cleanup = (|| -> Result<()> {
+        let active = cli(&["ps", "--active-only"])?;
+        for run in active.as_array().context("missing demo inventory")? {
+            cli(&[
+                "stop",
+                run["id"].as_str().context("missing demo run ID")?,
+                "--force",
+            ])?;
+        }
+        ensure!(
+            cli(&["ps", "--active-only"])? == json!([]),
+            "demo still running"
+        );
+        Ok(())
+    })();
+    if let Err(e) = cleanup {
+        let path = temp.keep();
+        return Err(e).with_context(|| format!("demo state retained in {}", path.display()));
+    }
+    temp.close()?;
+    session
 }

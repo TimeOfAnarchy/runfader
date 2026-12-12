@@ -286,6 +286,27 @@ impl Catalog {
         page
     }
 
+    pub(crate) fn check_task(
+        &self,
+        project: &Project,
+        name: &str,
+        params: &Parameters,
+        actor: Actor,
+    ) -> Result<Run> {
+        let entry = self
+            .tasks
+            .get(name)
+            .context("unknown task, see list_tasks")?;
+        ensure!(
+            entry.service.is_none(),
+            "use up for managed services or groups"
+        );
+        self.run(project, name, params, actor)?
+            .runs
+            .pop()
+            .context("missing task run")
+    }
+
     pub fn run(
         &self,
         project: &Project,

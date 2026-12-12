@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "runfader",
   "display_name": "Runfader",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Run local dev servers, follow logs and manage shared tasks with coding agents and VS Code.",
   "long_description": "Use one project folder across your MCP client, the Runfader CLI and the optional VS Code extension. Discover tasks, start a development stack, wait for a port or log line, and inspect live CPU and memory. Pin a service in VS Code to protect it from agent restarts.\n\nIncludes binaries for Windows x64 and Linux x64 (glibc 2.31 or newer). Select a trusted project. Runfader can execute commands as your user and return local logs to your MCP client. The selected folder scopes process tracking and does not sandbox commands.",
   "author": {
@@ -53,6 +53,18 @@
     }
   },
   "tools": [
+    {
+      "name": "check",
+      "description": "Run a one-off command or task and return its exit code and a short failure excerpt."
+    },
+    {
+      "name": "summary",
+      "description": "See active runs and the latest failures in a compact project overview."
+    },
+    {
+      "name": "wait_group",
+      "description": "Watch the recorded members of a group for the first failure or completion."
+    },
     {
       "name": "list_tasks",
       "description": "Find tasks, configured services and groups."

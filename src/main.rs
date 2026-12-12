@@ -1,4 +1,5 @@
 mod catalog;
+mod concise;
 mod connect;
 mod crossfade;
 mod demo;
@@ -20,6 +21,7 @@ mod services;
 mod shutdown;
 mod store;
 mod task;
+mod tui;
 #[cfg(windows)]
 mod windows_job;
 
@@ -58,6 +60,16 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Open the interactive process and log dashboard.
+    #[command(visible_alias = "ui")]
+    Tui {
+        /// Explore an isolated web preview and worker. Both stop on exit.
+        #[arg(long)]
+        demo: bool,
+        /// Render a single plain-text frame for a pipe or report.
+        #[arg(long)]
+        once: bool,
+    },
     #[command(hide = true)]
     DemoProcess {
         role: demo::Role,
@@ -65,6 +77,21 @@ enum Action {
     },
     /// Configure a project-local MCP server for a trusted workspace.
     Connect { client: connect::Client },
+    /// Run one command or task and show its exit code and any failure excerpt.
+    Check {
+        #[arg(long, conflicts_with = "argv", required_unless_present = "argv")]
+        task: Option<String>,
+        #[arg(last=true,num_args=1..)]
+        argv: Vec<String>,
+        /// How long to wait (0–120 seconds). The run continues after a timeout.
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+    },
+    /// Show active processes and recent unresolved failures.
+    Summary {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Start a background command and return its run ID.
     Run {
         #[arg(long)]
@@ -208,6 +235,17 @@ fn main() {
 
 fn execute() -> Result<()> {
     let cli = Cli::parse();
+    if let Action::Tui { demo: true, once } = cli.action {
+        anyhow::ensure!(
+            !cli.agent
+                && !cli.json
+                && cli.reason.is_none()
+                && cli.session.is_none()
+                && !cli.override_lease,
+            "use runfader tui --demo as a developer"
+        );
+        return demo::dashboard(once);
+    }
     let mut project = Project::open(cli.project.as_deref())?;
     if cli.override_lease {
         anyhow::ensure!(
@@ -231,6 +269,7 @@ fn execute() -> Result<()> {
             matches!(
                 cli.action,
                 Action::Run { .. }
+                    | Action::Check { .. }
                     | Action::RunTask { .. }
                     | Action::Task { .. }
                     | Action::Up { .. }
@@ -285,6 +324,80 @@ fn execute() -> Result<()> {
             result
         }
         Action::Mcp => return mcp::serve(project),
+        Action::Tui { once, .. } => {
+            anyhow::ensure!(!cli.json, "use summary or ps for JSON");
+            anyhow::ensure!(
+                !cli.agent || once,
+                "interactive controls require a developer"
+            );
+            return tui::show(project, once);
+        }
+        Action::Check {
+            task,
+            argv,
+            timeout,
+        } => {
+            let result = concise::Check {
+                task,
+                argv: (!argv.is_empty()).then_some(argv),
+                timeout: Some(timeout),
+                ..Default::default()
+            }
+            .execute(&project, actor)?;
+            if cli.json {
+                println!("{result}");
+            } else {
+                let state = if result["timeout"] == true {
+                    "timeout"
+                } else if result["exit_code"] == 0 && result.get("status").is_none() {
+                    "passed"
+                } else {
+                    result["status"].as_str().unwrap_or("failed")
+                };
+                println!("{}  {state}", result["id"].as_str().unwrap_or_default());
+                if let Some(msg) = result["error"].as_str() {
+                    println!("{msg}");
+                }
+            }
+            let code = if result["timeout"] == true {
+                124
+            } else if result.get("status").is_some() {
+                1
+            } else {
+                result["exit_code"].as_i64().unwrap_or(1) as i32
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+        Action::Summary { limit } => {
+            let overview = concise::summary(&project, limit)?;
+            if !cli.json {
+                println!(
+                    "{} active  {} failed or lost",
+                    overview["active"], overview["failed"]
+                );
+                for row in overview["runs"].as_array().into_iter().flatten() {
+                    println!(
+                        "{:<24} {:<10} {}",
+                        row["id"].as_str().unwrap_or_default(),
+                        row["status"].as_str().unwrap_or_default(),
+                        row["name"]
+                            .as_str()
+                            .or(row["command"].as_str())
+                            .unwrap_or_default()
+                    );
+                }
+                for key in ["omitted", "unreadable"] {
+                    if let Some(n) = overview.get(key) {
+                        println!("{n} {key}");
+                    }
+                }
+                return Ok(());
+            }
+            overview
+        }
         Action::Supervise { id } => return project.supervise(&id),
         Action::Location => json!(lifecycle::display_path(&project.storage)),
         Action::Stats { target } => {

@@ -5,6 +5,10 @@ description: Manage workspace servers, workers, and long-running checks through 
 
 Use the Runfader MCP server for the intended workspace when connected. For a named service, check its current run before starting another. A human pin reserves control. If a process is external to Runfader, coordinate with its owner before switching launchers.
 
+On Runfader 0.14+, start with `summary` to see live runs and failures. For one-off tests use `check` with `argv` or `task` and a short `reason`. Read the exit code and failure excerpt before requesting logs. On timeout the run continues. Follow the returned ID. CLI equivalents are `runfader --agent --json summary` and `runfader --agent --json check -- PROGRAM ARG...`.
+
+For a recorded stack, use `wait_group` with its `group` name. To launch and watch in one call, use `up` with `service` and `wait` in seconds. Use `wait_any` for an explicit subset of run IDs.
+
 Read the workspace process map with MCP `map` or `runfader graph --json`. Use dependency edges to inspect a group and each node's `run.id` for its current generation.
 
 Use MCP `stats` or `runfader --agent --json stats` to sample CPU and resident memory for active runs in this project. Pass a run ID as `target` for one process tree. 100% CPU equals one logical core. Treat partial readings as estimates and null values as unavailable.

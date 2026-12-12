@@ -2,6 +2,26 @@
 
 [Installation and quick start](../README.md)
 
+## Terminal dashboard
+
+Run `runfader tui` (alias `runfader ui`) from a trusted project, or choose the folder with `runfader --project PATH tui`. Runfader 0.14 includes the dashboard in the same Windows and Linux executables as the CLI. It reads the same run IDs and logs as VS Code and MCP. It tracks only processes started through Runfader. The program running inside a task has non-interactive stdin.
+
+Use `runfader tui --demo` to try an isolated example. It starts an HTTP preview on a free loopback port and a worker, with two groups sharing the preview. Select **Groups**, review the plan for `dev` and confirm it. Only the worker stops. Quitting the demo stops its remaining processes and removes the temporary project. Its processes also expire after ten minutes.
+
+| Key | Action |
+| --- | --- |
+| **1** / **2** / **3** / **4** | Switch between live processes, tasks, recorded groups and history. **Tab** cycles views. |
+| **↑** / **↓** or **k** / **j** | Select an item. **/** filters the current view, **Esc** clears the filter. |
+| **t** then **Enter** | Run a catalog task. Supply text, choose an option with the arrow keys or enter a file path if requested. |
+| **:** | Review a command for PowerShell on Windows or `/bin/sh` on Linux. It runs in the project root. Available outside the demo. |
+| **Enter** on a process | Expand its log. **PgUp** pauses the tail, **PgDn** scrolls forward and **End** resumes following. |
+| **s** / **f** / **r** | Request shutdown, force stop the tree or restart. Confirm with **y**, cancel with **n** or **Esc**. |
+| **p** / **a** / **h** | Toggle a pin, take over an agent run or check its configured health probe. |
+| **g** then **Enter** | Review a group shutdown, including shared services. Confirmation checks the original plan token. |
+| **F5** / **?** / **q** | Refresh, show shortcuts or detach. In a normal project, closing the dashboard leaves the service lifetimes unchanged. |
+
+Use a terminal at least 46 columns by 14 rows. Narrow terminals stack the panels. The dashboard samples about every 1.5 seconds and shows up to 500 log lines from the newest 32 KiB. Use `runfader logs RUN_ID` for more output. For a plain, non-interactive snapshot, use `runfader tui --once`. Use `runfader summary --json` for scripts.
+
 ## VS Code sidebar
 
 [Install Runfader from the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) or run `code --install-extension timeofanarchy.runfader`. Version 0.13 supports Windows x64 and Linux x64 with glibc. Use the VSIX for the host that runs the workspace extension. For example, a WSL workspace needs the Linux binary and the project's tools inside WSL. The [quick start](../README.md#try-it-in-vs-code) covers manual installation.
@@ -99,6 +119,28 @@ If your desktop client supports binary MCP bundles, install `runfader-0.13.0.mcp
 Select **Trusted project folder** when prompted. Use the same root as in VS Code to see the same runs. Ask the client to list project tasks to verify the connection. The bundle starts a local stdio server on Windows x64 or Linux x64 with glibc 2.31 or newer. It includes both executables and needs no separate runtime.
 
 Only enable Runfader in a trusted client. Tools can run programs as your user and send log excerpts to the client. The folder selects the project and its run history. It provides no sandbox. If you already connected this client through the VS Code commands, keep that connection or remove it before installing another copy.
+
+### Compact agent workflows
+
+The following tools require Runfader 0.14 or newer. After upgrading, reconnect the client to the new executable and start a fresh MCP session.
+
+| Goal | MCP request | Result |
+| --- | --- | --- |
+| Run a test | `check` with `{"argv":["node","test.js"]}` | Run ID and exit code, plus a short failure excerpt on error. |
+| Run a catalog task | `check` with `{"task":"npm: test","timeout":60}` | Same response. Task inputs and a file path are optional. Use `up` for services and groups. |
+| Inspect the project | `summary` with `{}` | Active runs, lost supervisors and the latest failures. Returns at most 20 rows by default. Check `omitted` and `unreadable` when present. |
+| Watch a running group | `wait_group` with `{"group":"dev","timeout":30}` | Watches the recorded run IDs at entry. Later replacements stay outside that watch. Set `event` to `exit` to match successful exits and stops too. |
+| Start and watch | `up` with `{"service":"checks","wait":30}` | Starts the group, then watches those exact runs. Without `wait`, `up` still returns the individual run records. |
+
+`check` accepts exactly one of `argv` or `task`. It waits up to 30 seconds by default. A timeout returns `timeout: true`, the ID and current status. The process continues running. Follow it with `wait`, `logs` or `stop`. The CLI forms are `runfader check -- PROGRAM ARG...` and `runfader check --task LABEL`. The CLI exits with the child code on completion, 124 on timeout or 1 for an interrupted or lost run. Inspect `--json` to distinguish a timeout from a child that exited with 124.
+
+Group watches return `matched`, `timeout` or `all_finished`. The default event is a failure or lost supervisor. As with `wait_any`, all the wait budgets above are in seconds, up to 120. Group startup has its own readiness checks before the wait begins. Neither timeout nor a matched failure stops the other processes.
+
+Short failures prefer up to three error lines from the newest 1 MiB and fall back to a supervisor error or the log tail. The excerpt is capped at 512 bytes plus a possible ellipsis. Use the ID for further diagnosis. Line-mode `logs` omits false `more` and `scan_limited` flags, zero `omitted_long_lines` and unused timestamp metadata. Missing flags mean false.
+
+To reproduce the token comparison, install Python's `tiktoken` and Node.js. Run `python scripts/token-benchmark.py PATH_TO_NEW_BINARY --baseline PATH_TO_0.13.0_BINARY`. The script starts temporary test projects, checks that the expected errors are found, and fails if the median exceeds the defined budgets. Omit `--baseline` to enforce the budgets alone.
+
+It counts the tool name, arguments and returned text using `o200k_base`, with definitions and instructions counted separately. The baseline uses `run` → `wait_for` → `logs` for a failed test and `up` → `wait_any` for nine workers. The new paths are `check` and `up` with `wait`. These synthetic measurements exclude client protocol wrappers, caching, reasoning and billing. A short shell command or an exact shell filter can cost fewer tokens.
 
 ### Waiting and diagnosing runs
 

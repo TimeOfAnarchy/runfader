@@ -1,6 +1,6 @@
 [package]
 name = "runfader"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 description = "A local process manager for VS Code and coding agents, with a shared CLI and MCP server"
 license = "MIT"
@@ -10,16 +10,19 @@ publish = false
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
 getrandom = "0.4"
 jsonc-parser = { version = "0.34.0", features = ["serde"] }
 pathdiff = "0.2"
 process-wrap = { version = "10", default-features = false, features = ["std", "job-object", "process-group", "creation-flags"] }
 regex = "1"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 toml_edit = "0.25"
+unicode-width = "0.2"
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 
 [target.'cfg(windows)'.dependencies]

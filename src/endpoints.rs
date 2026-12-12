@@ -128,13 +128,17 @@ pub(crate) fn owns_port(project: &Project, run: &Run, port: u16, exclusive: bool
     .is_some_and(|ports| ports.contains(&port))
 }
 
+pub(crate) fn observed_ports(project: &Project, runs: &[Run]) -> Ports {
+    ports(project, runs, None)
+}
+
 pub fn ps(
     project: &Project,
     runs: &[Run],
     targeted: bool,
     mut present: impl FnMut(&Run) -> Value,
 ) -> Vec<Value> {
-    let mut ports = ports(project, runs, None);
+    let mut ports = observed_ports(project, runs);
     runs.iter()
         .enumerate()
         .map(|(index, run)| {

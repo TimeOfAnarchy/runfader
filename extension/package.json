@@ -2,7 +2,7 @@
   "name": "runfader",
   "displayName": "Runfader — Agent Task Console",
   "description": "See which dev servers and tasks your coding agents started. Read their logs and manage the same runs from VS Code, the CLI, or MCP.",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "icon": "media/runfader.png",
   "publisher": "timeofanarchy",
   "license": "MIT",

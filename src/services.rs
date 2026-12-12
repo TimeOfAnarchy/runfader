@@ -77,6 +77,24 @@ pub fn groups(project: &Project) -> Result<Vec<String>> {
     Ok(claims(project)?.into_keys().collect())
 }
 
+pub(crate) fn memberships(project: &Project) -> Result<BTreeMap<String, Vec<String>>> {
+    Ok(claims(project)?
+        .into_iter()
+        .map(|(name, claims)| (name, claims.into_iter().map(|c| c.id).collect()))
+        .collect())
+}
+
+// Capture the receipt between group operations. Never hold a lock while waiting.
+pub(crate) fn group_ids(project: &Project, name: &str) -> Result<Vec<String>> {
+    check_name(name)?;
+    let _guard = project.exclusive()?;
+    let _group = group_guard(project, name, false)?;
+    let members = memberships(project)?
+        .remove(name)
+        .with_context(|| format!("no recorded up for {name}"))?;
+    Ok(members)
+}
+
 pub fn preflight_restart(project: &Project, old: &str) -> Result<()> {
     let groups = claims(project)?;
     if groups.values().flatten().any(|c| c.id == old) {

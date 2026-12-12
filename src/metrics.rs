@@ -53,21 +53,25 @@ pub fn stats(project: &Project, target: Option<&str>) -> Result<Value> {
         Some(id) => vec![project.resolve(id)?],
         None => project.active_runs()?,
     };
+    sample_runs(project, &runs, target.is_some())
+}
+
+pub(crate) fn sample_runs(project: &Project, runs: &[Run], targeted: bool) -> Result<Value> {
     let started = Instant::now();
-    let first = crate::endpoints::sample(project, &runs);
+    let first = crate::endpoints::sample(project, runs);
     if first.iter().any(|tree| !tree.members.is_empty()) {
         thread::sleep(Duration::from_millis(250));
     }
     let elapsed = started.elapsed();
-    let last = crate::endpoints::sample(project, &runs);
+    let last = crate::endpoints::sample(project, runs);
     let mut rows = Vec::new();
     for ((run, old), new) in runs.iter().zip(&first).zip(&last) {
         let current = match project.resolve(&run.id) {
             Ok(current) => current,
-            Err(_) if target.is_none() => continue,
+            Err(_) if !targeted => continue,
             Err(e) => return Err(e),
         };
-        if target.is_none() && !current.active() {
+        if !targeted && !current.active() {
             continue;
         }
         let same = same_attempt(run, &current);

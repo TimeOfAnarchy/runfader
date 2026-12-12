@@ -14,85 +14,106 @@ mod wait_any;
 
 fn tools() -> Vec<Value> {
     let string = json!({"type":"string","minLength":1});
-    let reason = json!({"type":"string","minLength":1,"maxLength":crate::store::MAX_REASON,"description":"One short line explaining this launch or control action, shown to the developer."});
-    let override_lease = json!({"type":"boolean","description":"Explicitly override another agent session's lease. Requires reason; human pins still apply."});
-    let ttl = json!({"type":"integer","minimum":1,"description":"Stop a newly launched run after this many seconds."});
-    let ports = json!({"type":"array","items":{"type":"integer","minimum":1,"maximum":65535},"description":"Local TCP ports this process will listen on. Runfader checks for conflicts before launch and reserves them until exit."});
-    let stop_with_session = json!({"type":"boolean","description":"Stop a newly launched run when this MCP connection ends."});
+    let reason = json!({"type":"string","minLength":1,"maxLength":crate::store::MAX_REASON,"description":"One-line reason."});
+    let override_lease = json!({"type":"boolean","description":"Override a foreign lease with reason. Pins still apply."});
+    let ttl = json!({"type":"integer","minimum":1,"description":"Lifetime in seconds."});
+    let ports = json!({"type":"array","items":{"type":"integer","minimum":1,"maximum":65535},"description":"Reserve TCP ports."});
+    let stop_with_session = json!({"type":"boolean","description":"Stop on MCP disconnect."});
     let mut specs = Vec::new();
+    let seconds = json!({"type":"integer","minimum":0,"maximum":crate::logtools::MAX_TIMEOUT});
+    let argv = json!({"type":"array","items":{"type":"string"},"minItems":1});
+    let inputs = json!({"type":"object","additionalProperties":{"type":"string"}});
     let mut add = |name: &str, description: &str, properties: Value, required: &[&str]| {
         specs.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}));
     };
     add(
+        "check",
+        "Run argv or a task and return ID, exit code and short errors. Timeout (30s default) leaves it running.",
+        json!({"argv":argv,"cwd":string,"task":string,"inputs":inputs,"file":string,"reason":reason,"timeout":seconds}),
+        &[],
+    );
+    add(
+        "summary",
+        "Active runs and latest failures. Use ps for details.",
+        json!({"limit":{"type":"integer","minimum":1,"maximum":100}}),
+        &[],
+    );
+    add(
+        "wait_group",
+        "Watch recorded group members. First failure by default, event=exit includes successful exits and stops.",
+        json!({"group":string,"event":{"type":"string","enum":["failure","exit"]},"timeout":seconds}),
+        &["group"],
+    );
+    add(
         "list_tasks",
-        "Discover project services and tasks from VS Code, package.json, pyproject.toml, Makefiles and Docker Compose. Filter by name or source. Inspect argv for discovered tasks before run_task.",
+        "Search tasks and services by name or source. Use exact labels with run_task.",
         json!({"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0}}),
         &[],
     );
     add(
         "run_task",
-        "Launch a task from list_tasks by its exact name. Reuses matching active services. Returns run IDs for logs and wait.",
-        json!({"name":string,"inputs":{"type":"object","additionalProperties":{"type":"string"}},"file":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session,"ports":ports}),
+        "Launch a catalog task or service. Returns run IDs.",
+        json!({"name":string,"inputs":inputs,"file":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session,"ports":ports}),
         &["name"],
     );
     add(
         "run",
-        "Launch a background executable with literal arguments. An active matching name is reused.",
-        json!({"name":string,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session,"ports":ports}),
+        "Start a background process with literal argv. Reuse an identical active name.",
+        json!({"name":string,"argv":argv,"cwd":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session,"ports":ports}),
         &["argv"],
     );
     add(
         "stats",
-        "Sample managed service trees for 250 ms. CPU percent uses 100 per logical core, RSS is in bytes. Use target for one run or service. Null metrics indicate unavailable counters.",
+        "CPU (100% per core) and RSS bytes for active run trees. Null means unavailable.",
         json!({"target":string}),
         &[],
     );
     add(
         "ps",
-        "Find a run by name or ID, or list recent runs newest first (20 per page by default). ports are observed TCP listeners; reserved_ports are declared by the run. urls are local HTTP(S) origins from logs. Set detail for full command and paths.",
+        "Run records, ports and URLs. Last 20 by default. detail includes argv, paths and leases.",
         json!({"target":string,"detail":{"type":"boolean"},"active_only":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0}}),
         &[],
     );
     add(
         "logs",
-        "Read plain output, tailing 2048 raw bytes by default. In line mode, return up to lines entries (default 30). Use grep or level with context for tracebacks. Continue with next_cursor even on an empty page. truncated_before marks expired bytes after rotation.",
+        "Plain 2 KiB tail or 30 lines with grep/level. Resume at next_cursor. Check truncated_before.",
         json!({
             "target":string,
-            "cursor":{"type":"integer","minimum":0,"description":"Absolute raw byte position. Omit to tail."},
+            "cursor":{"type":"integer","minimum":0,"description":"Byte offset."},
             "max_bytes":{"type":"integer","minimum":4,"maximum":65536,"description":"Byte mode only."},
-            "grep":{"type":"string","minLength":1,"maxLength":1024,"description":"Regex over plain lines."},
-            "level":{"type":"string","enum":["error"],"description":"Recognize error markers and tracebacks in text."},
-            "since":{"type":"integer","minimum":0,"description":"Include lines whose first byte was recorded at or after this Unix epoch time in milliseconds. Older runs without ingestion timestamps are excluded."},
+            "grep":{"type":"string","minLength":1,"maxLength":1024,"description":"Regex."},
+            "level":{"type":"string","enum":["error"]},
+            "since":{"type":"integer","minimum":0,"description":"Unix ms, timed lines only."},
             "lines":{"type":"integer","minimum":1,"maximum":100},
-            "context":{"type":"integer","minimum":0,"maximum":20,"description":"Lines of context per side for grep or level. Defaults to 6 for level and 0 for grep."}
+            "context":{"type":"integer","minimum":0,"maximum":20,"description":"Lines per side. Error default 6, grep 0."}
         }),
         &["target"],
     );
     add(
         "wait",
-        "Wait for completion, or return current status after timeout (seconds).",
+        "Wait for exit or return current status.",
         json!({"target":string,"timeout":{"type":"integer","minimum":0,"maximum":crate::logtools::MAX_TIMEOUT}}),
         &["target"],
     );
     add(
         "wait_for",
-        "Choose exactly one condition: pattern, port, or exit:true. Returns a matching line, a run-owned listening port, or exit status. On timeout or early exit, returns a short log tail.",
+        "Wait for one of pattern, owned TCP port or exit. Use cursor 0 for startup logs.",
         json!({
             "target":string,
-            "pattern":{"type":"string","minLength":1,"maxLength":1024,"description":"Regex checked against complete new plain lines, including the final line when the run exits."},
-            "cursor":{"type":"integer","minimum":0,"description":"Only with pattern. By default start at the current end. Use 0 to include retained startup output."},
+            "pattern":{"type":"string","minLength":1,"maxLength":1024,"description":"Regex on new lines."},
+            "cursor":{"type":"integer","minimum":0,"description":"Pattern offset, default EOF."},
             "port":{"type":"integer","minimum":1,"maximum":65535,"description":"TCP port listened on by this run's process tree."},
             "exit":{"type":"boolean","const":true},
-            "timeout":{"type":"integer","minimum":0,"maximum":crate::logtools::MAX_TIMEOUT,"description":"Seconds. Defaults to 15."},
-            "tail_lines":{"type":"integer","minimum":1,"maximum":20,"description":"Maximum log lines to return on failure. Defaults to 8."}
+            "timeout":{"type":"integer","minimum":0,"maximum":crate::logtools::MAX_TIMEOUT,"description":"Seconds."},
+            "tail_lines":{"type":"integer","minimum":1,"maximum":20,"description":"Failure tail size."}
         }),
         &["target"],
     );
     add(
         "wait_any",
-        "Watch specific run IDs. By default return the first observed failure or lost supervisor with a short log tail. Use event:exit for any completion. Returns all_finished if every run finishes without the requested event.",
+        "First failure or loss among run IDs. event=exit includes success and stop.",
         json!({
-            "ids":{"type":"array","items":string,"minItems":1,"maxItems":wait_any::MAX_IDS,"uniqueItems":true,"description":"Immutable run IDs from run, run_task, up or ps."},
+            "ids":{"type":"array","items":string,"minItems":1,"maxItems":wait_any::MAX_IDS,"uniqueItems":true},
             "event":{"type":"string","enum":["failure","exit"],"default":"failure"},
             "timeout":{"type":"integer","minimum":0,"maximum":crate::logtools::MAX_TIMEOUT,"default":15}
         }),
@@ -100,61 +121,61 @@ fn tools() -> Vec<Value> {
     );
     add(
         "stop",
-        "Apply the run's shutdown rule and return immediately. While stopping, use logs or wait. Set force:true for immediate tree termination. Human pins apply. Configure a service in runfader.json with shutdown.force_after_ms (milliseconds or \"never\") and optional shutdown.argv (instance-specific command).",
+        "Request shutdown. Use wait to confirm. Force kills the tree immediately.",
         json!({"target":string,"force":{"type":"boolean"},"override_lease":override_lease,"reason":reason}),
         &["target"],
     );
     add(
         "crossfade",
-        "Warm the named service on its configured alternate PORT. After its own TCP listener passes readiness, switch the run name and group ownership and request graceful shutdown of the predecessor. The returned run reports the new port. Only for services launched with ready_tcp and crossfade_port. Pins and session leases apply.",
+        "Move a configured service to its alternate port after checking readiness.",
         json!({"target":string,"reason":reason,"override_lease":override_lease}),
         &["target"],
     );
     add(
         "restart",
-        "Stop this run and launch a new generation. Human pins apply.",
+        "Replace the run using its saved environment.",
         json!({"target":string,"reason":reason,"override_lease":override_lease}),
         &["target"],
     );
     add(
         "up",
-        "Start a configured service or group and its dependencies.",
-        json!({"service":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session,"ports":ports}),
+        "Start a stack. Set wait (seconds) for one compact failure or completion result instead of run records.",
+        json!({"service":string,"reason":reason,"ttl":ttl,"stop_with_session":stop_with_session,"ports":ports,"wait":seconds}),
         &["service"],
     );
     add(
         "explain",
-        "Explain the run owner, reason, pending restart, dependency impact, group claims and shutdown policy. Inspect only.",
+        "Show ownership, dependencies and shutdown rules.",
         json!({"target":string}),
         &["target"],
     );
     add(
         "doctor",
-        "Diagnose unreadable history, lost supervisors, broken groups, unavailable ports and slow drains without changing processes.",
+        "Diagnose project state, broken records and port conflicts.",
         json!({}),
         &[],
     );
     add(
         "health",
-        "Check one running generation with its configured loopback TCP or HTTP probe. ready is null for a process without a probe.",
+        "Probe a service. Null readiness means no probe.",
         json!({"target":string}),
         &["target"],
     );
     add(
         "map",
-        "Read the same workspace process map as VS Code. Returns nodes with current status and run IDs, plus directed dependency and labeled runtime edges. Group active/total counts distinct processes, including transitive dependencies.",
+        "Service dependency graph with current run IDs.",
         json!({}),
         &[],
     );
     add(
         "plan",
-        "Show the dependency order without starting anything.",
+        "Preview launch order.",
         json!({"service":string}),
         &["service"],
     );
     add(
         "down",
-        "Preview with plan:true. Pass the returned token as expect to stop only reviewed generations. Foreign leases require override_lease and a reason.",
+        "Preview with plan=true. Use expect=token to apply the reviewed shutdown.",
         json!({"service":string,"reason":reason,"override_lease":override_lease,"plan":{"type":"boolean"},"expect":string}),
         &["service"],
     );
@@ -287,6 +308,16 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
     };
     let agent = Actor::Agent;
     Ok(match name {
+        "check" => {
+            let (project, fields) = launch_options(project, args, session)?;
+            serde_json::from_value::<crate::concise::Check>(fields)?.execute(&project, agent)?
+        }
+        "summary" => {
+            crate::concise::summary(project, usize::try_from(num("limit")?.unwrap_or(20))?)?
+        }
+        "wait_group" => {
+            serde_json::from_value::<wait_any::GroupArgs>(args.clone())?.wait(project)?
+        }
         "list_tasks" => {
             let limit = num("limit")?.unwrap_or(30);
             ensure!(
@@ -406,13 +437,18 @@ fn call(project: &Project, name: &str, args: &Value, session: Option<&str>) -> R
         "health" => crate::health::inspect(project, param("target")?)?,
         "plan" => json!(services::plan(project, param("service")?)?),
         "up" => {
+            let wait = num("wait")?;
+            ensure!(
+                wait.is_none_or(|seconds| seconds <= crate::logtools::MAX_TIMEOUT),
+                "wait must be 0..120 seconds"
+            );
             let (project, _) = launch_options(project, args, session)?;
-            json!(
-                services::up(&project, param("service")?, agent)?
-                    .iter()
-                    .map(brief)
-                    .collect::<Vec<_>>()
-            )
+            let runs = services::up(&project, param("service")?, agent)?;
+            if let Some(timeout) = wait {
+                wait_any::started(&project, runs, timeout)?
+            } else {
+                json!(runs.iter().map(brief).collect::<Vec<_>>())
+            }
         }
         "down" => {
             let project = control_options(project, args)?;
@@ -508,7 +544,7 @@ pub fn serve(mut project: Project) -> Result<()> {
                                 .filter(|v| VERSIONS.contains(v))
                                 .unwrap_or(VERSIONS[0]);
                             Ok(
-                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use Runfader for project processes so the developer can see them. Discover tasks with list_tasks and launch by exact name with run_task. Include a short reason when launching or restarting. Use wait_any with run IDs to watch several tasks for failure. Use ps to find an existing run and its ports, and stats to sample CPU and resident memory. Use wait_for with the run ID for readiness (pattern and cursor:0 for startup, or port), or exit:true for completion. Use logs with grep or level:error for diagnostics and next_cursor for more output. Add ttl in seconds or stop_with_session to agent-only watchers. Respect pins and session owners. Override a foreign lease only for a required control action and explain why. Use health to check readiness, explain for owners and dependencies, and doctor for diagnostics. Preview down with plan:true and pass its token as expect. Use restart for a new generation. Use map for the shared process graph, plan for launch order and up to start a group. Put launch dependencies in runfader.json and labeled runtime links in runfader.map.json."}),
+                                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"runfader","version":env!("CARGO_PKG_VERSION")},"instructions":"Use check for tests, run_task for services, summary for status, wait_group for a stack. Include a short launch reason. Respect pins and session leases. Preview down before applying."}),
                             )
                         }
                         Some("ping") => Ok(json!({})),
@@ -523,6 +559,9 @@ pub fn serve(mut project: Project) -> Result<()> {
                                     let waiting = matches!(
                                         name,
                                         "wait"
+                                            | "check"
+                                            | "summary"
+                                            | "wait_group"
                                             | "wait_for"
                                             | "wait_any"
                                             | "restart"

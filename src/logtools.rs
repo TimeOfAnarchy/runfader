@@ -254,7 +254,7 @@ impl LogArgs {
             context == 0 || filter.is_some(),
             "context requires grep or level"
         );
-        Ok(serde_json::to_value(query(
+        let mut page = serde_json::to_value(query(
             &project.resolve(&target)?,
             cursor,
             limit,
@@ -262,7 +262,16 @@ impl LogArgs {
             since,
             context,
             false,
-        )?)?)
+        )?)?;
+        if let Some(fields) = page.as_object_mut() {
+            fields.retain(|key, value| match key.as_str() {
+                "scan_limited" | "more" => value != false,
+                "timestamps_missing" => since.is_some(),
+                "omitted_long_lines" => value != 0,
+                _ => true,
+            });
+        }
+        Ok(page)
     }
 }
 
@@ -279,6 +288,29 @@ struct LinePage {
     timestamps_missing: bool,
     omitted_long_lines: u64,
     text: String,
+}
+
+// A one-shot check needs a useful failure even when many passing tests follow it.
+// Prefer recognized diagnostics, then fall back to the last output of the process.
+pub(crate) fn failure_excerpt(run: &Run) -> Option<String> {
+    let error = query(run, None, 3, Some(Filter::Error), None, 0, true)
+        .ok()
+        .map(|p| p.text)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| run.error.clone())
+        .or_else(|| bounded_plain_tail(run, 2048).ok())?;
+    let text = error.trim();
+    let start = text.rmatch_indices('\n').nth(2).map_or(0, |(i, _)| i + 1);
+    let text = &text[start..];
+    if text.is_empty() {
+        return None;
+    }
+    let end = text.floor_char_boundary(512);
+    Some(if end < text.len() {
+        format!("{}…", &text[..end])
+    } else {
+        text.to_owned()
+    })
 }
 
 struct Selection {

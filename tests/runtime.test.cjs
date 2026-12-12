@@ -1393,3 +1393,227 @@ test(
     await assert.rejects(agent.tool('stats', { target: 'unknown' }));
   },
 );
+
+test('check returns one bounded result, keeps the full log and never launches invalid requests', async (t) => {
+  const f = await fixture(t),
+    s = mcp(t, f);
+  const hello = await s.init();
+  const specs = await s.request('tools/list', {});
+  assert.deepEqual(
+    specs.tools.map((t) => t.name).sort(),
+    require('../mcpb/manifest.json')
+      .tools.map((t) => t.name)
+      .sort(),
+  );
+  assert.equal(hello.serverInfo.version, require('../mcpb/manifest.json').version);
+  assert.ok(hello.instructions.length < 300);
+  await fs.writeFile(
+    path.join(f.root, 'runfader.json'),
+    JSON.stringify({ services: { api: { argv: idle } } }),
+  );
+  for (const args of [
+    {},
+    { argv: idle, timeout: 121 },
+    { task: 'api' },
+    { argv: idle, task: 'api' },
+    { argv: idle, cwd: '..' },
+    { argv: idle, unknown: true },
+  ]) {
+    await assert.rejects(s.tool('check', args));
+  }
+  assert.deepEqual(await f.call('ps'), []);
+  const ok = await s.tool('check', {
+    argv: [process.execPath, '-e', 'console.log("done")'],
+    reason: 'check ok',
+  });
+  assert.deepEqual(ok, { id: ok.id, exit_code: 0 });
+  assert.equal((await f.call('ps', ok.id)).reason, 'check ok');
+  const msg = 'ERROR cart.test.js:42 expected 3 items, got 2';
+  const failed = await s.tool('check', {
+    argv: [
+      process.execPath,
+      '-e',
+      "console.log('" + msg + "');console.log('PASS next\\n'.repeat(500));process.exitCode=7",
+    ],
+  });
+  assert.deepEqual(failed, { id: failed.id, exit_code: 7, error: msg });
+  assert.ok((await f.call('logs', failed.id)).text.includes('PASS next'));
+  const long = await s.tool('check', {
+    argv: [process.execPath, '-e', "console.log('😃'.repeat(5000));process.exitCode=11"],
+  });
+  assert.ok(Buffer.byteLength(long.error) <= 515);
+  const timeout = await s.tool('check', { argv: idle, timeout: 0 });
+  assert.equal(timeout.timeout, true);
+  assert.equal((await f.call('ps', timeout.id)).status, 'running');
+  await f.call('stop', timeout.id, '--force');
+  await fs.writeFile(
+    path.join(f.root, 'package.json'),
+    JSON.stringify({ scripts: { smoke: 'node -v' } }),
+  );
+  const task = await s.tool('check', { task: 'npm: smoke' });
+  assert.equal(task.exit_code, 0);
+  assert.equal((await f.call('check', '--task', 'npm: smoke')).exit_code, 0);
+  await assert.rejects(
+    execute(
+      exe,
+      [
+        '--project',
+        f.root,
+        '--json',
+        'check',
+        '--',
+        process.execPath,
+        '-e',
+        "console.log('plain failure');process.exitCode=9",
+      ],
+      { env: f.env, windowsHide: true },
+    ),
+    (err) => err.code === 9 && JSON.parse(err.stdout).error === 'plain failure',
+  );
+});
+test('summary counts live runs, suppresses superseded failures and exposes unreadable records', async (t) => {
+  const f = await fixture(t),
+    s = mcp(t, f);
+  await s.init();
+  assert.deepEqual(await s.tool('summary', {}), { active: 0, failed: 0 });
+  const bad = await f.call(
+    'run',
+    '--name',
+    'worker',
+    '--',
+    process.execPath,
+    '-e',
+    'process.exit(6)',
+  );
+  await f.call('wait', bad.id);
+  assert.equal((await s.tool('summary', {})).failed, 1);
+  const good = await s.tool('run', { name: 'worker', argv: idle });
+  await f.call('pin', good.id);
+  const pending = await s.tool('summary', {});
+  assert.deepEqual(pending, {
+    active: 1,
+    failed: 0,
+    runs: [{ id: good.id, name: 'worker', agent: true, status: 'running', pinned: true }],
+  });
+  await s.tool('run', { name: 'api', argv: idle });
+  const broken = path.join(await f.call('location'), 'r-1-broken');
+  await fs.mkdir(broken);
+  await fs.writeFile(path.join(broken, 'state.json'), '{bad');
+  const page = await s.tool('summary', { limit: 1 });
+  assert.deepEqual(page, await f.call('summary', '--limit', '1'));
+  assert.equal(page.unreadable, 1);
+  assert.equal(page.omitted, 1);
+  assert.equal(page.runs.length, 1);
+  await assert.rejects(s.tool('summary', { limit: 0 }));
+});
+test('wait_group watches recorded IDs after manifest edits and up can wait in one call', async (t) => {
+  const f = await fixture(t),
+    s = mcp(t, f);
+  await s.init();
+  const file = path.join(f.root, 'runfader.json');
+  const definition = {
+    services: {
+      worker: { argv: idle },
+      tests: {
+        argv: [
+          process.execPath,
+          '-e',
+          "setTimeout(()=>{console.log('ERROR bad import');console.log('PASS\\n'.repeat(600));process.exitCode=3},350)",
+        ],
+      },
+      dev: { depends_on: ['worker', 'tests'] },
+    },
+  };
+  await fs.writeFile(file, JSON.stringify(definition));
+  await assert.rejects(s.tool('wait_group', { group: 'missing' }), /no recorded/);
+  await assert.rejects(s.tool('up', { service: 'dev', wait: 121 }), /wait/);
+  assert.deepEqual(await f.call('ps'), []);
+  const result = await s.tool('up', { service: 'dev', wait: 8 });
+  assert.equal(result.outcome, 'matched');
+  assert.equal(result.run.error, 'ERROR bad import');
+  assert.equal(result.run.exit_code, 3);
+  assert.equal(result.run.name, 'tests');
+  assert.equal(result.tail, undefined);
+  await fs.writeFile(file, '{}');
+  assert.deepEqual(await s.tool('wait_group', { group: 'dev', timeout: 0 }), result);
+  assert.equal((await f.call('ps', 'worker')).status, 'running');
+  await f.call('down', 'dev');
+  await assert.rejects(s.tool('wait_group', { group: 'dev' }), /no recorded/);
+  await fs.writeFile(file, JSON.stringify({ services: { worker: { argv: idle } } }));
+  assert.deepEqual(await s.tool('up', { service: 'worker', wait: 0 }), { outcome: 'timeout' });
+  const first = await f.call('ps', 'worker');
+  const waiting = s.tool('wait_group', { group: 'worker', timeout: 8, event: 'exit' });
+  await pause(250);
+  const next = await f.call('restart', first.id);
+  assert.equal((await waiting).run.id, first.id);
+  assert.notEqual(first.id, next.id);
+  assert.deepEqual(await s.tool('wait_group', { group: 'worker', timeout: 0 }), {
+    outcome: 'timeout',
+  });
+  await f.call('stop', next.id, '--force');
+  assert.deepEqual(await s.tool('wait_group', { group: 'worker' }), { outcome: 'all_finished' });
+});
+
+test('terminal snapshot strips control codes, shows remarks and does not change run state', async (t) => {
+  const f = await fixture(t);
+  const run = await f.call(
+    '--agent',
+    '--session',
+    'owner',
+    '--reason',
+    'Check checkout',
+    'run',
+    '--name',
+    'api',
+    '--',
+    process.execPath,
+    '-e',
+    "console.log('\\x1b[31mERROR sample\\x1b[0m\\x1b]0;injection\\x07');setInterval(()=>{},1000)",
+  );
+  await output(f.call, run.id, /ERROR sample/);
+  await f.call('pin', run.id);
+  const options = { env: f.env, windowsHide: true, timeout: 14000 };
+  const prefix = ['--project', f.root];
+  const { stdout } = await execute(exe, [...prefix, 'tui', '--once'], options);
+  for (const value of [
+    'RUNFADER',
+    'Live processes',
+    'api',
+    'Check checkout',
+    'cli-owner',
+    'PINNED',
+    'ERROR sample',
+    'CPU',
+    'RAM',
+  ])
+    assert.ok(stdout.includes(value), value);
+  assert.doesNotMatch(stdout, /\x1b|injection/);
+  await assert.rejects(execute(exe, [...prefix, 'tui'], options), /interactive terminal/);
+  await assert.rejects(execute(exe, [...prefix, '--agent', 'tui'], options), /developer/);
+  await assert.rejects(execute(exe, [...prefix, '--json', 'ui'], options), /summary or ps/);
+  const kept = await f.call('ps', run.id);
+  assert.equal(kept.pid, run.pid);
+  assert.ok(kept.pinned);
+});
+test('terminal demo stays isolated from the selected project and retires its own processes', async (t) => {
+  const f = await fixture(t);
+  const real = await f.call('run', '--name', 'worker', '--', ...idle);
+  const dir = path.join(f.root, 'temp');
+  await fs.mkdir(dir);
+  const options = {
+    env: { ...f.env, TMPDIR: dir, TMP: dir, TEMP: dir },
+    windowsHide: true,
+    timeout: 25000,
+  };
+  const unchanged = await fs.readdir(f.root);
+  const { stdout } = await execute(exe, ['--project', f.root, 'tui', '--demo', '--once'], options);
+  for (const value of ['2 active', 'worker', 'preview', 'DEMO', 'heartbeat'])
+    assert.ok(stdout.includes(value), stdout);
+  assert.deepEqual(await fs.readdir(dir), []);
+  assert.deepEqual(await fs.readdir(f.root), unchanged);
+  assert.deepEqual(
+    (await f.call('ps', '--active-only')).map((r) => r.id),
+    [real.id],
+  );
+  assert.equal((await f.call('ps', real.id)).pid, real.pid);
+});
