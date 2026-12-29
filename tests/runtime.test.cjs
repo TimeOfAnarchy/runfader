@@ -51,6 +51,62 @@ async function output(call, id, pattern) {
   }
   throw Error('Timed out reading test log');
 }
+
+test('one project reader serves ordered raw/plain pages and probes, then releases the pipe', async (t) => {
+  const { root, env, call } = await fixture(t);
+  const folder = { uri: { fsPath: root, toString: () => root } };
+  const { observers } = require('../extension/observer');
+  let starts = 0;
+  const reader = observers(exe, () => {
+    starts++;
+    return { env, cwd: root };
+  });
+  const read = (op, params) => reader.read(folder, { op, ...params });
+  const { id } = await call('run', '--', process.execPath, '-e', String.raw`
+    process.stdout.write('\x1b[32m' + 'x'.repeat(65529) + '🚀\x1b[0m\nlast line\n');
+    setInterval(() => {}, 1000);
+  `);
+  try {
+    await output(call, id, /last line/);
+    const [stats, raw, plain, activity, graph] = await Promise.all([
+      read('stats'),
+      read('logs', { id, plain: false, cursor: 0 }),
+      read('logs', { id, plain: true, cursor: 0 }),
+      read('activity'),
+      read('graph'),
+    ]);
+    assert.equal(stats.runs[0].id, id);
+    assert.deepEqual(activity, await call('activity'));
+    assert.deepEqual(graph, await call('graph'));
+    assert.equal(raw.active, true);
+    assert.deepEqual(raw.page, await call('logs', id, '--cursor', '0'));
+    assert.deepEqual(plain.page, await call('logs', id, '--plain', '--cursor', '0'));
+    assert.equal(plain.page.more, true);
+    assert.equal(plain.page.text, 'x'.repeat(65529));
+    const next = await read('logs', { id, plain: true, cursor: plain.page.next_cursor });
+    assert.equal(next.page.text, '🚀\nlast line\n');
+    await assert.rejects(read('stop', { id }), /unknown variant/);
+    await assert.rejects(read('activity', { extra: true }), /unknown field/);
+    await assert.rejects(read('logs', { id: '../other', plain: false }), /invalid run ID/);
+    assert.equal((await read('activity'))[0].id, id);
+    assert.equal(starts, 1);
+    const pending = read('stats');
+    reader.close(root);
+    await assert.rejects(pending, /closed/);
+    await call('stop', id, '--force');
+    const final = await read('logs', { id, plain: false });
+    assert.equal(final.active, false);
+    assert.deepEqual(final.page, await call('logs', id));
+    assert.equal(starts, 2);
+    await pause(5250);
+    assert.deepEqual(await read('activity'), []);
+    assert.equal(starts, 3);
+  } finally {
+    reader.dispose();
+  }
+  await assert.rejects(read('activity'), /closed/);
+});
+
 function mcp(t, f) {
   const proc = spawn(exe, ['--project', f.root, 'mcp'], {
     env: f.env,
@@ -791,9 +847,10 @@ test('stop delivers a catchable signal, waits for cleanup and bounds an ignored 
     sig,
   );
   await output(call, ignore.id, /ready/);
-  const start = Date.now();
+  const start = performance.now();
   assert.equal((await call('stop', ignore.id)).stop_method, 'forced');
-  assert.ok(Date.now() - start >= 550);
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed >= 550, `ignored signal escalated after ${elapsed} ms`);
 });
 test('stop-agent-runs requests normal shutdown only for unpinned agent generations in this project', { timeout: 20000 }, async (t) => {
   const { call, root, env } = await fixture(t);

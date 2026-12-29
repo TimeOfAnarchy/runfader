@@ -17,7 +17,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 const POLL: Duration = Duration::from_millis(120);
-const PAGE: u64 = 64 * 1024;
+pub(crate) const PAGE: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -179,8 +179,11 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 pub(crate) fn publish<T: Serialize>(path: &Path, value: &T, _retry: bool) -> Result<()> {
     let mut temp = NamedTempFile::new_in(path.parent().context("missing parent directory")?)?;
-    serde_json::to_writer(&mut temp, value)?;
-    temp.flush()?;
+    {
+        let mut writer = std::io::BufWriter::new(&mut temp);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+    }
     #[cfg(windows)]
     {
         // Readers and file watchers can briefly deny replacement on Windows.
@@ -356,6 +359,13 @@ impl Project {
         Ok(inventory.runs)
     }
     pub(crate) fn inventory(&self) -> Result<Inventory> {
+        self.inventory_with(|_, dir| self.read_run(dir))
+    }
+
+    pub(crate) fn inventory_with(
+        &self,
+        mut read: impl FnMut(&str, &Path) -> Result<Run>,
+    ) -> Result<Inventory> {
         let mut inventory = Inventory::default();
         for entry in fs::read_dir(&self.storage)? {
             let entry = entry?;
@@ -364,7 +374,7 @@ impl Project {
                 continue;
             }
             let dir = entry.path();
-            match self.read_run(&dir) {
+            match read(&id, &dir) {
                 Ok(run) => inventory.runs.push(run),
                 Err(_) if !dir.try_exists()? => {}
                 Err(e) => inventory.issues.push(RecordIssue {
@@ -829,18 +839,23 @@ impl Project {
                     run.status = if status.success() { "exited" } else { "failed" }.into();
                     break;
                 }
-                if Instant::now() >= next_expiry_check && lifetime.expired(self, started) {
-                    next_expiry_check = Instant::now() + Duration::from_secs(1);
-                    match lifetime.request_stop(self, dir, run) {
-                        Ok(true) => {
-                            auto_stopped = true;
-                            continue;
+                if lifetime.enabled() && Instant::now() >= next_expiry_check {
+                    // TTLs use whole seconds since launch. Don't accumulate poll
+                    // jitter or reopen a live session marker on every stop poll.
+                    next_expiry_check =
+                        started + Duration::from_secs(started.elapsed().as_secs() + 1);
+                    if lifetime.expired(self, started) {
+                        match lifetime.request_stop(self, dir, run) {
+                            Ok(true) => {
+                                auto_stopped = true;
+                                continue;
+                            }
+                            Err(err) if !reported_expiry_error => {
+                                reported_expiry_error = true;
+                                eprintln!("Runfader lifetime stop request: {err:#}");
+                            }
+                            _ => {}
                         }
-                        Err(err) if !reported_expiry_error => {
-                            reported_expiry_error = true;
-                            eprintln!("Runfader lifetime stop request: {err:#}");
-                        }
-                        _ => {}
                     }
                 }
                 thread::sleep(POLL);

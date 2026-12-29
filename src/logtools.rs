@@ -120,26 +120,42 @@ impl Scanner {
         &mut self,
         snapshot: &Snapshot<'_>,
         end: u64,
+        tail_lines: Option<usize>,
         mut line: impl FnMut(Line) -> Result<bool>,
     ) -> Result<bool> {
-        for byte in snapshot.raw(self.cursor, end)? {
+        let raw = snapshot.raw(self.cursor, end)?;
+        // For an unfiltered tail, don't allocate strings that cannot survive
+        // this chunk. Keep a spare line for every possible oversized record
+        // and a preceding newline so all retained lines start in the chunk.
+        // Still advance ANSI state, cursor and long-line counts for the prefix.
+        let skip = tail_lines
+            .and_then(|limit| {
+                raw.iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, b)| **b == b'\n')
+                    .nth(limit + raw.len() / MAX_LINE as usize)
+                    .map(|(i, _)| i + 1)
+            })
+            .unwrap_or(0);
+        for (i, byte) in raw.into_iter().enumerate() {
             let shown = visible(&mut self.state, byte);
             let len = self.cursor - self.start;
             self.cursor += 1;
             if byte == b'\n' {
-                if let Some(record) = self.finish_line(len > MAX_LINE)
+                if let Some(record) = self.finish_line(len > MAX_LINE, i < skip)
                     && !line(record)?
                 {
                     return Ok(false);
                 }
-            } else if shown && len < MAX_LINE && !self.skip_first {
+            } else if i >= skip && shown && len < MAX_LINE && !self.skip_first {
                 self.visible.push(byte);
             }
         }
         Ok(true)
     }
 
-    fn finish_line(&mut self, too_long: bool) -> Option<Line> {
+    fn finish_line(&mut self, too_long: bool, discard: bool) -> Option<Line> {
         let start = self.start;
         self.start = self.cursor;
         let record = if self.skip_first {
@@ -147,6 +163,8 @@ impl Scanner {
             None
         } else if too_long {
             self.long_lines += 1;
+            None
+        } else if discard {
             None
         } else {
             let bytes = self.visible.strip_suffix(b"\r").unwrap_or(&self.visible);
@@ -161,7 +179,7 @@ impl Scanner {
 
     fn finish_terminal_fragment(&mut self) -> Option<Line> {
         if self.cursor > self.start {
-            self.finish_line(self.cursor - self.start > MAX_LINE)
+            self.finish_line(self.cursor - self.start > MAX_LINE, false)
         } else {
             None
         }
@@ -400,9 +418,10 @@ fn query(
         Ok(selection.add(line.text, hit))
     };
     let mut has_room = true;
+    let tail_lines = (cursor.is_none() && filter.is_none() && since.is_none()).then_some(lines);
     while scan.cursor < end {
         let to = end.min(scan.cursor.saturating_add(CHUNK));
-        has_room = scan.read(&snapshot, to, &mut add)?;
+        has_room = scan.read(&snapshot, to, tail_lines, &mut add)?;
         if !has_room {
             break;
         }
@@ -552,7 +571,7 @@ impl WaitArgs {
                 };
                 while scanner.cursor < to {
                     let end = to.min(scanner.cursor.saturating_add(CHUNK));
-                    if !scanner.read(&snapshot, end, &mut check)?
+                    if !scanner.read(&snapshot, end, None, &mut check)?
                         || (timeout > 0 && Instant::now() >= deadline)
                     {
                         break;

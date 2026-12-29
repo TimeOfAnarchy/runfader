@@ -24,6 +24,8 @@ Use `runfader tui --demo` to try an isolated example. It starts an HTTP preview 
 
 Use a terminal at least 46 columns by 14 rows. Narrow terminals stack the panels. The dashboard samples about every 1.5 seconds and shows up to 500 log lines from the newest 32 KiB. Use `runfader logs RUN_ID` for more output. For a plain, non-interactive snapshot, use `runfader tui --once`. Use `runfader summary --json` for scripts.
 
+The dashboard rechecks live runs on each refresh and can reuse completed records for up to 30 seconds. Press **F5** to reread the history and selected log. Control commands always check the current run record.
+
 ## VS Code sidebar
 
 [Install the published version from the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) or run `code --install-extension timeofanarchy.runfader`. For a particular version, use the Windows x64 or Linux x64 VSIX for the host running the workspace extension. For example, a WSL workspace needs the Linux binary and the project's tools inside WSL. The [quick start](../README.md#try-it-in-vs-code) covers manual installation.
@@ -293,6 +295,8 @@ Open folders are announced in the extension's local profile storage and checked 
 ### CPU and memory
 
 The sidebar and map sample active processes about every 2.4 seconds while visible. Select a process on the map for the latest 24 samples. The charts stay in memory. A new run or PID starts a fresh chart.
+
+VS Code reuses a local `runfader observe` process per project for logs, activity checks and metrics. It exits after five seconds without requests or when the extension disconnects. Closing the color log stops its subscription. Activity checks can continue while managed processes are running, even with the sidebar hidden.
 
 Use `runfader stats` for all active runs in one project or `runfader --json stats api` to inspect one name or run ID. MCP `stats` accepts `{}` or `{"target":"RUN_ID"}`. One request takes two readings about 250 ms apart.
 

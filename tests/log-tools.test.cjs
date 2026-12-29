@@ -207,6 +207,26 @@ test('line reads survive rotation and report skipped oversized records', async (
   assert.equal(log.omitted_long_lines, 1);
 });
 
+test('plain line tails match a full scan across ANSI, chunk boundaries and oversized lines', async (t) => {
+  const f = await fixture(t, 2 * 1024 * 1024);
+  const target = await f.run(String.raw`
+    process.stdout.write('prefix\n'.repeat(160000) + 'x'.repeat(16384) + '\n' +
+      'y'.repeat(16385) + '\n' + 'z'.repeat(70000) + '\n' +
+      '\x1b]title\n' + 'hidden\n'.repeat(600) + '\x07visible\n' +
+      'oversized'.repeat(3000) + '\nlast 🚀\r\nfragment');
+  `);
+  await f.tool('wait_for', { target, exit: true });
+  for (const lines of [1, 3, 100]) {
+    const tail = await f.tool('logs', { target, lines });
+    const full = await f.tool('logs', { target, lines, grep: '.*' });
+    assert.deepEqual(tail, full);
+    assert.equal(tail.omitted_long_lines, 3);
+    assert.equal(tail.scan_limited, true);
+    assert.doesNotMatch(tail.text, /hidden/);
+    if (lines === 3) assert.equal(tail.text, 'visible\nlast 🚀\nfragment\n');
+  }
+});
+
 test('error filtering honors explicit structured severity over message text', async (t) => {
   const f = await fixture(t);
   const json = [

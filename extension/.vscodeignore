@@ -1,5 +1,6 @@
 **/*
 !extension.js
+!observer.js
 !color-log.js
 !run-status.js
 !history.js

@@ -113,6 +113,40 @@ exports.run = async () => {
     const [a] = await cli(client, 'up', 'worker');
     const [b] = await cli(server, 'up', 'worker');
     await api.refresh();
+    // Disposing the PTY must release its file watcher even while the worker
+    // continues to print. Closing an older PTY must not detach a plain log.
+    const native = require('node:fs');
+    const watchFile = native.watchFile, unwatchFile = native.unwatchFile;
+    const subscriptions = new Set();
+    try {
+      native.watchFile = function (file, options, listener) {
+        if (file === a.log_path) subscriptions.add(listener);
+        return watchFile.call(this, file, options, listener);
+      };
+      native.unwatchFile = function (file, listener) {
+        subscriptions.delete(listener);
+        return unwatchFile.call(this, file, listener);
+      };
+      const item = { folder: client, run: a };
+      const viewer = () => vscode.window.terminals.find((t) => t.name === 'Runfader · Color Log');
+      await command('logsColor', item);
+      const first = await until(viewer);
+      check.equal(subscriptions.size, 1);
+      first.dispose();
+      await until(() => !viewer());
+      await until(() => !subscriptions.size);
+      await command('logsColor', item);
+      const second = await until(viewer);
+      await command('logs', item);
+      second.dispose();
+      await until(() => !viewer());
+      check.equal(subscriptions.size, 1);
+      await command('logs', { folder: server, run: b });
+      check.equal(subscriptions.size, 0);
+    } finally {
+      native.watchFile = watchFile;
+      native.unwatchFile = unwatchFile;
+    }
     panel = await command('mapAll');
     check.ok(panel.webview.html.includes('id="projects"'));
     let graph, readings, guide;
@@ -171,7 +205,6 @@ exports.run = async () => {
     check.equal(graph.nodes.length, 4);
     check.ok(demo.webview.html.includes('id="next-step"'));
     // Restrict the simulated failure to this new test folder's own state path.
-    const native = require('node:fs');
     const watch = native.watch;
     const storage = await cli(polling, 'location');
     let attempts = 0;

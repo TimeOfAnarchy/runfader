@@ -303,6 +303,9 @@ impl App {
             K::Enter => self.enter(),
             K::Char(c @ ('s' | 'f' | 'r' | 'p' | 'a' | 'h')) => self.control(c),
             K::F(5) => {
+                self.force_refresh = true;
+                self.log_cursor = None;
+                self.next_log = Instant::now();
                 self.next = Instant::now();
                 if self.tab == Tab::Tasks {
                     self.action(vec!["list-tasks".into()]);

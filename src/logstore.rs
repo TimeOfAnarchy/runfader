@@ -633,47 +633,62 @@ impl IngestionClock {
 }
 
 pub fn read(run: &Run, requested: Option<u64>, budget: u64, plain: bool) -> Result<LogPage> {
-    read_page(run, requested, budget, plain, true)
+    Snapshot::open(run)?.page(run, requested, budget, plain, true)
 }
 
 pub fn bounded_plain_tail(run: &Run, budget: u64) -> Result<String> {
-    Ok(read_page(run, None, budget, true, false)?.text)
+    Ok(Snapshot::open(run)?
+        .page(run, None, budget, true, false)?
+        .text)
 }
 
-fn read_page(
-    run: &Run,
-    requested: Option<u64>,
-    budget: u64,
-    plain: bool,
-    exact_legacy: bool,
-) -> Result<LogPage> {
-    ensure!(
-        (4..=65536).contains(&budget),
-        "max_bytes must be between 4 and 65536"
-    );
+// Compare the absolute end across rotated segments, not just output.log's
+// length. A cursor before an incomplete UTF-8 suffix will still cause a
+// final read on exit.
+pub fn changed_tail(run: &Run, budget: u64, previous: Option<u64>) -> Result<Option<LogPage>> {
     let snapshot = Snapshot::open(run)?;
-    let size = snapshot.size;
-    let wanted = requested.unwrap_or(size.saturating_sub(budget));
-    ensure!(wanted <= size, "cursor exceeds log size");
-    let start = wanted.max(snapshot.oldest);
-    let end = size.min(start.saturating_add(budget));
-    let mut raw = snapshot.raw(start, end)?;
-    if run.active() || end < size {
-        trim_incomplete(&mut raw);
+    if Some(snapshot.size) == previous {
+        return Ok(None);
     }
-    let next = start + raw.len() as u64;
-    if plain && !raw.is_empty() {
-        let mut state = snapshot.ansi_state(start, exact_legacy)?;
-        raw.retain(|&b| visible(&mut state, b));
+    snapshot.page(run, None, budget, true, false).map(Some)
+}
+
+impl Snapshot<'_> {
+    fn page(
+        &self,
+        run: &Run,
+        requested: Option<u64>,
+        budget: u64,
+        plain: bool,
+        exact_legacy: bool,
+    ) -> Result<LogPage> {
+        ensure!(
+            (4..=65536).contains(&budget),
+            "max_bytes must be between 4 and 65536"
+        );
+        let size = self.size;
+        let wanted = requested.unwrap_or(size.saturating_sub(budget));
+        ensure!(wanted <= size, "cursor exceeds log size");
+        let start = wanted.max(self.oldest);
+        let end = size.min(start.saturating_add(budget));
+        let mut raw = self.raw(start, end)?;
+        if run.active() || end < size {
+            trim_incomplete(&mut raw);
+        }
+        let next = start + raw.len() as u64;
+        if plain && !raw.is_empty() {
+            let mut state = self.ansi_state(start, exact_legacy)?;
+            raw.retain(|&b| visible(&mut state, b));
+        }
+        Ok(LogPage {
+            id: run.id.clone(),
+            cursor: start,
+            next_cursor: next,
+            more: next < size && (next == end || end < size),
+            truncated_before: (wanted < self.oldest).then_some(self.oldest),
+            text: String::from_utf8_lossy(&raw).into_owned(),
+        })
     }
-    Ok(LogPage {
-        id: run.id.clone(),
-        cursor: start,
-        next_cursor: next,
-        more: next < size && (next == end || end < size),
-        truncated_before: (wanted < snapshot.oldest).then_some(snapshot.oldest),
-        text: String::from_utf8_lossy(&raw).into_owned(),
-    })
 }
 
 #[cfg(test)]
@@ -681,6 +696,30 @@ mod tests {
     use super::*;
     #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn changed_tail_tracks_rotation_and_a_split_utf8_suffix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("output.log");
+        let mut run: Run = serde_json::from_value(serde_json::json!({
+            "id":"r-sample", "argv":["test"], "cwd":dir.path(), "actor":"human",
+            "created_ms":1, "log_path":path, "status":"running", "pinned":false
+        }))?;
+        fs::write(&path, "first")?;
+        let first = changed_tail(&run, 5, None)?.unwrap();
+        assert_eq!(first.text, "first");
+        assert!(changed_tail(&run, 5, Some(first.next_cursor))?.is_none());
+        fs::rename(&path, dir.path().join("segment-0-0-0.log"))?;
+        fs::write(&path, b"next\xf0")?;
+        let next = changed_tail(&run, 5, Some(first.next_cursor))?.unwrap();
+        assert_eq!(next.text, "next");
+        assert_eq!(next.next_cursor, 9);
+        run.status = "exited".into();
+        let last = changed_tail(&run, 5, Some(next.next_cursor))?.unwrap();
+        assert_eq!(last.text, "next\u{fffd}");
+        assert_eq!(last.next_cursor, 10);
+        Ok(())
+    }
 
     #[test]
     fn bounds_ansi_replay_with_a_stale_checkpoint() -> Result<()> {

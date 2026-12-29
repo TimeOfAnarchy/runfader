@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     io::Write,
     process::{Command, Stdio},
+    time::{Duration, SystemTime},
 };
 
 pub(super) fn clean(s: &str) -> String {
@@ -55,11 +56,44 @@ pub(super) struct Snapshot {
     pub metrics: HashMap<String, Value>,
     pub ports: HashMap<String, String>,
     pub warning: Option<String>,
+    cached_since: Option<SystemTime>,
 }
 
 impl Snapshot {
-    pub fn read(project: &Project) -> Result<Self> {
-        let mut inventory = project.inventory()?;
+    pub fn read(project: &Project, previous: Option<&Self>) -> Result<Self> {
+        // The dashboard may reuse completed records only. Enumerate IDs again
+        // so pruning and short-lived new jobs are visible on the next tick.
+        // Live, lost and routed generations always go through read_run.
+        let previous = previous.filter(|s| {
+            s.cached_since
+                .is_some_and(|at| at.elapsed().is_ok_and(|age| age < Duration::from_secs(30)))
+        });
+        let cached_since = previous
+            .and_then(|s| s.cached_since)
+            .unwrap_or_else(SystemTime::now);
+        let completed: HashMap<_, _> = previous
+            .into_iter()
+            .flat_map(|s| &s.runs)
+            .filter(|r| {
+                r.crossfade.is_none()
+                    && matches!(r.status.as_str(), "exited" | "stopped" | "failed")
+            })
+            .map(|r| (r.id.as_str(), r))
+            .collect();
+        let mut inventory = project.inventory_with(|id, dir| {
+            if let Some(&prior) = completed.get(id)
+                && dir
+                    .join("state.json")
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t < cached_since)
+            {
+                let mut run = prior.clone();
+                run.pinned = dir.join("pinned").try_exists()?;
+                return Ok(run);
+            }
+            project.read_run(dir)
+        })?;
         let mut warning = (!inventory.issues.is_empty())
             .then(|| format!("{} unreadable records · run doctor", inventory.issues.len()));
         let groups = services::memberships(project).unwrap_or_else(|e| {
@@ -94,6 +128,7 @@ impl Snapshot {
             metrics,
             ports,
             warning,
+            cached_since: Some(cached_since),
         })
     }
     pub fn get(&self, id: &str) -> Option<&Run> {
@@ -191,4 +226,67 @@ pub(super) fn shell(line: String) -> Vec<String> {
     #[cfg(not(windows))]
     let args = ["run", "--", "/bin/sh", "-c"];
     args.into_iter().map(str::to_owned).chain([line]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn cached_history_observes_pins_additions_pruning_and_changed_state() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = Project {
+            root: root.path().into(),
+            cwd: root.path().into(),
+            storage: root.path().into(),
+            crossfade_slot: None,
+            client: None,
+            owner: None,
+            reason: None,
+            override_lease: false,
+            ports: Default::default(),
+            lifetime: Default::default(),
+            disconnected: Default::default(),
+        };
+        let record = |id: &str| -> Result<_> {
+            let dir = project.dir(id)?;
+            fs::create_dir(&dir)?;
+            let state = dir.join("state.json");
+            fs::write(
+                &state,
+                json!({
+                    "id":id, "argv":["test"], "cwd":project.cwd, "actor":"human",
+                    "created_ms":1, "log_path":dir.join("output.log"),
+                    "status":"exited", "pinned":false
+                })
+                .to_string(),
+            )?;
+            fs::File::options()
+                .write(true)
+                .open(state)?
+                .set_modified(SystemTime::now() - Duration::from_secs(60))?;
+            Ok(dir)
+        };
+        let first = record("r-first")?;
+        let original = Snapshot::read(&project, None)?;
+        assert!(!original.get("r-first").unwrap().pinned);
+        fs::write(first.join("pinned"), "")?;
+        let other = record("r-other")?;
+        let next = Snapshot::read(&project, Some(&original))?;
+        assert!(next.get("r-first").unwrap().pinned);
+        assert!(next.get("r-other").is_some());
+        fs::remove_dir_all(other)?;
+        let state = first.join("state.json");
+        fs::write(&state, "invalid")?;
+        fs::File::options()
+            .write(true)
+            .open(state)?
+            .set_modified(SystemTime::now() + Duration::from_secs(1))?;
+        let changed = Snapshot::read(&project, Some(&next))?;
+        assert!(changed.runs.is_empty());
+        assert!(changed.warning.unwrap().contains("1 unreadable"));
+        Ok(())
+    }
 }

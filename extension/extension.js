@@ -6,6 +6,7 @@ const { parameters } = require('./task-catalog');
 const { provide } = require('./catalog-provider');
 const { runLabel, live: isLive } = require('./project-map');
 const { colorLog } = require('./color-log');
+const { observers } = require('./observer');
 const { runStatus } = require('./run-status');
 const { historyTasks, runCount, clearHistory } = require('./history');
 const { dashboards } = require('./dashboard');
@@ -62,7 +63,9 @@ function activate(context) {
   const retryFolders = new Set();
   const channel = vscode.window.createOutputChannel('Runfader');
   const diagnostics = vscode.window.createOutputChannel('Runfader · ' + ui('Diagnostics', 'Диагностика'));
-  const colors = colorLog();
+  const colors = colorLog(() => {
+    if (logSession?.color) closeLog();
+  });
   const status = runStatus(vscode, ui, (item) => showLog(item, { follow: false }), reportError);
   const workspaces = () =>
     (vscode.workspace.workspaceFolders || []).filter(
@@ -73,7 +76,8 @@ function activate(context) {
           context.extension.extensionKind === vscode.ExtensionKind.Workspace),
     );
   let refreshTimer;
-  let loading, queued = false, probing = false;
+  const pendingFolders = new Set();
+  let loading, refreshAll = false, probing = false;
   let logSession;
   let closed = false;
 
@@ -103,16 +107,23 @@ function activate(context) {
     );
   }
 
+  function optionsFor(folder) {
+    return {
+      cwd: folder.uri.fsPath,
+      env: demos.has(folder)
+        ? { ...process.env, RUNFADER_STATE_DIR: path.join(folder.uri.fsPath, '.state') }
+        : undefined,
+    };
+  }
+  const observer = observers(binary, optionsFor);
+
   function cliInput(folder, args, input) {
     return new Promise((resolve, reject) => {
       const child = execFile(
         binary,
         ['--json', '--project', folder.uri.fsPath, ...args],
         {
-          cwd: folder.uri.fsPath,
-          env: demos.has(folder)
-            ? { ...process.env, RUNFADER_STATE_DIR: path.join(folder.uri.fsPath, '.state') }
-            : undefined,
+          ...optionsFor(folder),
           windowsHide: true,
           encoding: 'utf8',
           maxBuffer: 16 * 1024 * 1024,
@@ -145,7 +156,19 @@ function activate(context) {
       child.stdin.end(input);
     });
   }
-  const cli = (folder, ...args) => cliInput(folder, args);
+  const cli = (folder, ...args) =>
+    folder.peer && args[0] === 'graph'
+      ? observer.read(folder, { op: 'graph' })
+      : cliInput(folder, args);
+  // Watchers and task providers need the same location during activation.
+  const locations = new Map();
+  function locationFor(folder) {
+    const id = folder.uri.toString();
+    if (!locations.has(id)) {
+      locations.set(id, cli(folder, 'location').finally(() => locations.delete(id)));
+    }
+    return locations.get(id);
+  }
   const sources = new Map();
   async function registerSources() {
     const folders = workspaces();
@@ -160,7 +183,7 @@ function activate(context) {
     for (const folder of folders) {
       const id = folder.uri.toString();
       if (sources.has(id)) continue;
-      const source = cli(folder, 'location').then((storage) =>
+      const source = locationFor(folder).then((storage) =>
         provide(folder, storage, peerDirectory),
       );
       sources.set(id, source);
@@ -172,11 +195,14 @@ function activate(context) {
       if (result.status === 'rejected') reportError(result.reason);
   }
 
-  function schedule() {
-    if (!closed && !refreshTimer) {
+  function schedule(id) {
+    if (closed) return;
+    if (typeof id === 'string') pendingFolders.add(id);
+    else refreshAll = true;
+    if (!loading && !refreshTimer) {
       refreshTimer = setTimeout(() => {
         refreshTimer = undefined;
-        refresh().catch(reportError);
+        flushChanges().catch(reportError);
       }, 120);
     }
   }
@@ -189,17 +215,30 @@ function activate(context) {
   }
 
   function refresh() {
+    refreshAll = true;
+    return flushChanges();
+  }
+
+  function refreshFolder(folder) {
+    pendingFolders.add(folder.uri.toString());
+    return flushChanges();
+  }
+
+  function flushChanges() {
     if (closed) return Promise.resolve();
-    if (loading) {
-      queued = true;
-      return loading;
-    }
+    if (loading) return loading;
+    clearTimeout(refreshTimer);
+    refreshTimer = undefined;
     loading = (async () => {
-      do {
-        queued = false;
-        await readSnapshots();
-      } while (!closed && queued);
-    })().finally(() => { loading = undefined; });
+      try {
+        while (!closed && (refreshAll || pendingFolders.size)) {
+          const affected = refreshAll ? undefined : new Set(pendingFolders);
+          pendingFolders.clear();
+          refreshAll = false;
+          await readSnapshots(affected);
+        }
+      } finally { loading = undefined; }
+    })();
     return loading;
   }
 
@@ -222,11 +261,11 @@ function activate(context) {
           const id = folder.uri.toString();
           const prior = cache.get(id);
           const external = demos.has(folder) || folder.peer;
-          if (!external && (!prior || retryFolders.has(id))) return schedule();
+          if (!external && (!prior || retryFolders.has(id))) return schedule(id);
           // Recursive watchers are unavailable on some filesystems. The
           // regular activity tick also drives polling in that case.
           if (!external && !watched.has(id)) {
-            schedule();
+            schedule(id);
             if (!view.visible && !board.isVisible(folder)) return;
           }
           if (!external && !prior.some((r) => isLive(r.status))) {
@@ -236,10 +275,10 @@ function activate(context) {
           try {
             if (!external && !view.visible && !board.isVisible(folder)) {
               metrics.delete(id);
-              if (key(await cli(folder, 'activity')) !== key(prior)) schedule();
+              if (key(await observer.read(folder, { op: 'activity' })) !== key(prior)) schedule(id);
               return;
             }
-            const sample = await cli(folder, 'stats');
+            const sample = await observer.read(folder, { op: 'stats' });
             if (closed) return;
             metrics.set(
               id,
@@ -258,11 +297,11 @@ function activate(context) {
               ),
             );
             updated = true;
-            if (!external && key(sample.runs) !== key(prior)) schedule();
+            if (!external && key(sample.runs) !== key(prior)) schedule(id);
             if (demos.has(folder)) board.checkDemo(folder, sample.runs);
           } catch {
             updated = metrics.delete(id) || updated;
-            if (!external) schedule();
+            if (!external) schedule(id);
           }
         }),
       );
@@ -273,12 +312,14 @@ function activate(context) {
     } finally { probing = false; }
   }
 
-  async function readSnapshots() {
+  async function readSnapshots(affected) {
     const folders = workspaces();
     for (const id of new Set([...watched.keys(), ...retryWatchAfter.keys(), ...cache.keys()])) {
       if (!folders.some((f) => f.uri.toString() === id)) {
         watched.get(id)?.close();
         watched.delete(id);
+        observer.close(id);
+        if (logSession?.folder.uri.toString() === id) closeLog();
         retryWatchAfter.delete(id);
         warnings.delete(id);
         retryFolders.delete(id);
@@ -287,8 +328,11 @@ function activate(context) {
     const results = await Promise.allSettled(
       folders.map(async (folder) => {
         const id = folder.uri.toString();
+        if (affected && !affected.has(id) && cache.has(id) && !retryFolders.has(id))
+          return [folder, cache.get(id)];
+        affected?.add(id);
         if (!watched.has(id) && Date.now() >= (retryWatchAfter.get(id) || 0)) {
-          const location = await cli(folder, 'location');
+          const location = await locationFor(folder);
           if (!closed && !watched.has(id)) {
             const fallback = (error) => {
               retryWatchAfter.set(id, Date.now() + 30000);
@@ -313,7 +357,7 @@ function activate(context) {
                   'restart.json',
                 ].includes(base)
               )
-                schedule();
+                schedule(id);
               if (
                 logSession?.folder.uri.toString() === id &&
                 (!file ||
@@ -330,7 +374,7 @@ function activate(context) {
                 watcher.close();
                 watched.delete(id);
                 fallback(error);
-                schedule();
+                schedule(id);
               });
               watched.set(id, watcher);
               retryWatchAfter.delete(id);
@@ -366,7 +410,11 @@ function activate(context) {
       if (!retryFolders.has(id)) cache.set(id, runs);
     }
     changed.fire();
-    board.updateAll();
+    board.updateAll(affected);
+    if (logSession && !logSession.ended) {
+      const run = cache.get(logSession.folder.uri.toString())?.find((r) => r.id === logSession.id);
+      if (run && !isLive(run.status)) queueLog(logSession);
+    }
     if (logSession?.followName) {
       const latest = cache
         .get(logSession.folder.uri.toString())
@@ -618,38 +666,51 @@ function activate(context) {
     }
     return vscode.window.showQuickPick(items, { title: title + ' · ' + folder.name, matchOnDescription: true });
   }
-  function queueLog(session) {
+  function queueLog(session, delay = 100) {
+    if (session !== logSession || session.ended || closed) return;
     session.dirty = true;
-    if (session.timer || session.reading || closed) return;
+    if (session.timer || session.reading) return;
     session.timer = setTimeout(() => {
       session.timer = undefined;
       loadLog(session).catch(reportError);
-    }, 100);
+    }, delay);
   }
   async function loadLog(session) {
     if (session !== logSession || closed || session.reading) return;
     session.reading = true;
     session.dirty = false;
+    let more = false;
     try {
-      const page = await cli(
-        session.folder,
-        'logs',
-        session.id,
-        ...(session.color ? [] : ['--plain']),
-        ...(session.cursor == null ? [] : ['--cursor', String(session.cursor)]),
-      );
+      const { page, active } = await observer.read(session.folder, {
+        op: 'logs', id: session.id, plain: !session.color, cursor: session.cursor,
+      });
       if (session !== logSession || closed) return;
-      session.cursor = page.next_cursor;
       const sink = session.color ? colors : channel;
       if (page.truncated_before != null)
         sink.append('\n[Runfader · earlier output expired]\n');
       if (page.text) sink.append(page.text);
-      if (page.more && page.next_cursor > page.cursor) session.dirty = true;
+      session.cursor = page.next_cursor;
+      session.failures = 0;
+      more = page.more && page.next_cursor > page.cursor;
+      if (!active && !more) {
+        // Keep the name to follow a restart, but stop polling the final file.
+        session.ended = true;
+        session.unwatch?.();
+        session.unwatch = undefined;
+      }
     } catch (error) {
-      if (session === logSession && !closed) throw error;
+      if (session !== logSession || closed) return;
+      // The failed request may have been triggered by the last write.
+      // Retry from the last delivered cursor, even if the file stays quiet.
+      if (++session.failures > 2) {
+        closeLog();
+        throw error;
+      }
+      session.dirty = true;
     } finally {
       session.reading = false;
-      if (session === logSession && session.dirty) queueLog(session);
+      // Coalesce filesystem notifications, not the pages already on disk.
+      if (more || session.dirty) queueLog(session, more ? 2 : session.failures * 250 + 100);
     }
   }
   function closeLog(folder) {
@@ -671,6 +732,7 @@ function activate(context) {
       id: item.run.id,
       color,
       follow,
+      failures: 0,
       followName: follow && latest?.id === item.run.id ? item.run.name : undefined,
     };
     logSession = session;
@@ -723,7 +785,7 @@ function activate(context) {
     try {
       await clearHistory(folder, { cli, cliInput, window: vscode.window, ui });
     } finally {
-      await refresh();
+      await refreshFolder(folder);
     }
   });
 
@@ -739,7 +801,7 @@ function activate(context) {
       ['run-task', '--params-stdin', '--', entry.name],
       JSON.stringify(params),
     );
-    await refresh();
+    await refreshFolder(folder);
     const own = service ? runs.find((r) => r.name === service) : runs[0];
     if (own) await showLog({ folder, run: own });
     else board.show(folder);
@@ -787,7 +849,7 @@ function activate(context) {
     vscode.window.setStatusBarMessage(`Runfader · ${folder.name} · ${message}${extra}`, 5000);
     if (skipped?.length) vscode.window.showWarningMessage(ui(
       `Skipped ${skipped.length} unreadable runs in ${folder.name}`, `Не удалось прочитать ${skipped.length} запусков в ${folder.name}`));
-    await refresh();
+    await refreshFolder(folder);
   }
   register('stopAgentRuns', async () => {
     const folder = await pickFolder();
@@ -863,7 +925,7 @@ function activate(context) {
       if (confirmed !== take) return;
       await cli(folder, 'adopt', id);
     } else if (action === 'cancelRestart') await cli(folder, 'cancel-restart', id);
-    await refresh();
+    await refreshFolder(folder);
   }
   for (const action of ['explain', 'adopt', 'health', 'cancelRestart']) {
     register(action, async item => {
@@ -941,7 +1003,10 @@ function activate(context) {
   );
   const board = dashboards(context, {
     peerDirectory,
-    closeLog,
+    closeLog(folder) {
+      closeLog(folder);
+      observer.close(folder.uri.toString());
+    },
     binary,
     demos,
     connectAgent,
@@ -957,7 +1022,7 @@ function activate(context) {
     choose,
     stopAgentRuns,
     log: showLog,
-    refresh,
+    refresh: refreshFolder,
     report: reportError,
   });
   register('demo', () => board.showDemo());
@@ -1013,7 +1078,7 @@ function activate(context) {
           ]
         : ['/bin/sh', '-c'];
     const run = await cli(folder, 'run', '--', ...shell, text);
-    await refresh();
+    await refreshFolder(folder);
     await showLog({ folder, run });
   });
   for (const command of ['stop', 'forceStop', 'restart', 'crossfade', 'pin', 'unpin']) {
@@ -1023,7 +1088,7 @@ function activate(context) {
       const run = command === 'stop' || command === 'forceStop'
         ? await cli(item.folder, 'stop', item.run.id, '--no-wait', ...(command === 'forceStop' ? ['--force'] : []))
         : await cli(item.folder, command, item.run.id);
-      await refresh();
+      await refreshFolder(item.folder);
       if ((command === 'restart' || command === 'crossfade') && logSession?.follow && logSession.id === item.run.id)
         await showLog({ folder: item.folder, run });
     });
@@ -1046,7 +1111,7 @@ function activate(context) {
       if (name) {
         if (verb === 'down') await previewDown(folder, name);
         else await cli(folder, verb, name);
-        await refresh();
+        await refreshFolder(folder);
       }
     });
   }
@@ -1077,6 +1142,7 @@ function activate(context) {
       clearInterval(healthTimer);
       clearTimeout(refreshTimer);
       closeLog();
+      observer.dispose();
       for (const watcher of watched.values()) watcher.close();
       closing = Promise.allSettled([
         board.dispose(),

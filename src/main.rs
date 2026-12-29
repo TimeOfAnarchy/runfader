@@ -15,6 +15,7 @@ mod logtools;
 mod maintenance;
 mod mcp;
 mod metrics;
+mod observe;
 mod port_claims;
 mod recovery;
 mod services;
@@ -224,6 +225,9 @@ enum Action {
     /// Lightweight live view for the extension's liveness check.
     #[command(hide = true)]
     Activity,
+    /// Project-scoped, read-only requests from the editor over stdio.
+    #[command(hide = true)]
+    Observe,
 }
 
 fn main() {
@@ -408,14 +412,8 @@ fn execute() -> Result<()> {
             }
             value
         }
-        Action::Activity => {
-            let rows = project.active_runs()?;
-            json!(rows.iter().map(|r|json!({
-                "id":r.id,"name":r.name,"status":r.status,"pid":r.pid,
-                "actor":r.actor,"owner":r.owner,"pinned":r.pinned,
-                "pending_restart":r.status=="stopping" && project.pending_restart(r).ok().flatten().is_some()
-            })).collect::<Vec<_>>())
-        }
+        Action::Activity => observe::activity(&project)?,
+        Action::Observe => return observe::serve(&project),
         Action::Ps {
             target,
             active_only,

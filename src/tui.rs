@@ -6,7 +6,7 @@ mod view;
 
 use crate::{
     logstore,
-    store::{Project, Run},
+    store::{LogPage, Project, Run},
 };
 use anyhow::{Result, ensure};
 use crossterm::{
@@ -24,7 +24,10 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     io::{self, IsTerminal},
-    sync::mpsc::{self, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -52,14 +55,15 @@ enum Overlay {
 
 enum Update {
     Snapshot(Result<Snapshot>),
-    Log(String, Result<String>),
+    Log(String, Result<Option<LogPage>>),
     Action(Vec<String>, u64, Result<Value>),
 }
 
 struct App {
     project: Project,
     demo: bool,
-    snapshot: Snapshot,
+    snapshot: Arc<Snapshot>,
+    force_refresh: bool,
     tasks: Vec<Value>,
     tab: Tab,
     filter: String,
@@ -68,6 +72,7 @@ struct App {
     selected: usize,
     logs: Vec<String>,
     log_id: String,
+    log_cursor: Option<u64>,
     reading: bool,
     next_log: Instant,
     scroll: usize,
@@ -92,7 +97,8 @@ impl App {
             project,
             tx,
             tab: Tab::Runs,
-            snapshot: Snapshot::default(),
+            snapshot: Arc::default(),
+            force_refresh: false,
             tasks: Vec::new(),
             rows: Vec::new(),
             selected: 0,
@@ -100,6 +106,7 @@ impl App {
             overlay: None,
             logs: Vec::new(),
             log_id: String::new(),
+            log_cursor: None,
             reading: false,
             next_log: Instant::now(),
             scroll: 0,
@@ -173,6 +180,7 @@ impl App {
             self.scroll = 0;
             self.log_rows = 0;
             self.logs.clear();
+            self.log_cursor = None;
             self.log_id = id;
             self.next_log = Instant::now();
         }
@@ -190,9 +198,10 @@ impl App {
         };
         self.reading = true;
         self.next_log = Instant::now() + Duration::from_millis(750);
+        let cursor = self.log_cursor;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = logstore::bounded_plain_tail(&run, 32 * 1024);
+            let result = logstore::changed_tail(&run, 32 * 1024, cursor);
             let _ = tx.send(Update::Log(run.id, result));
         });
     }
@@ -240,7 +249,7 @@ impl App {
         {
             self.focus = Some(id.to_owned());
         }
-        self.snapshot = snapshot;
+        self.snapshot = Arc::new(snapshot);
         if let Some(id) = &self.focus
             && let Some(run) = self.snapshot.get(id)
         {
@@ -291,7 +300,14 @@ impl App {
             Update::Log(id, result) => {
                 self.reading = false;
                 if self.log_id == id && self.scroll == 0 {
-                    self.show_tail(result);
+                    match result {
+                        Ok(Some(page)) => {
+                            self.log_cursor = Some(page.next_cursor);
+                            self.show_tail(Ok(page.text));
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.show_tail(Err(error)),
+                    }
                 }
             }
             Update::Action(args, navigation, result) => {
@@ -379,7 +395,7 @@ pub fn show(project: Project, once: bool) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(project, tx);
     if once {
-        app.apply_snapshot(Snapshot::read(&app.project)?);
+        app.apply_snapshot(Snapshot::read(&app.project, None)?);
         if let Some(run) = app.run() {
             app.show_tail(logstore::bounded_plain_tail(run, 32 * 1024));
         }
@@ -412,8 +428,8 @@ pub fn show(project: Project, once: bool) -> Result<()> {
     let mut visible = false;
     loop {
         for update in rx.try_iter() {
+            dirty |= !matches!(update, Update::Log(_, Ok(None)));
             app.receive(update);
-            dirty = true;
         }
         if closing && app.pending.is_empty() {
             break;
@@ -433,8 +449,12 @@ pub fn show(project: Project, once: bool) -> Result<()> {
             app.refreshing = true;
             app.next = Instant::now() + Duration::from_millis(1500);
             let (project, tx) = (app.project.clone(), app.tx.clone());
+            let previous = (!std::mem::take(&mut app.force_refresh)).then(|| app.snapshot.clone());
             thread::spawn(move || {
-                let _ = tx.send(Update::Snapshot(Snapshot::read(&project)));
+                let _ = tx.send(Update::Snapshot(Snapshot::read(
+                    &project,
+                    previous.as_deref(),
+                )));
             });
         }
         if dirty {

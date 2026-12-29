@@ -85,8 +85,10 @@ function dashboards(
     entry.panel.webview.postMessage({ type: "metrics", readings }).then(undefined, report);
   }
 
-  async function update(entry, peersOnly = false) {
+  async function update(entry, peersOnly = false, affected) {
     if (entry.disposed || (peersOnly && entry.loading)) return;
+    // A superseded request may be about to publish another folder's changes.
+    if (entry.loading) affected = undefined;
     const epoch = ++entry.epoch;
     entry.loading = true;
     try {
@@ -103,8 +105,9 @@ function dashboards(
       const snapshots = await Promise.all(
         folders.map(async (folder) => {
           // Local graphs have file watchers. Poll only the other windows.
-          if (peersOnly && !folder.peer && entry.local?.has(folder.uri.toString()))
-            return entry.local.get(folder.uri.toString());
+          const id = folder.uri.toString();
+          if (!folder.peer && (peersOnly || (affected && !affected.has(id))) && entry.local?.has(id))
+            return entry.local.get(id);
           try {
             return { folder, graph: await cli(folder, "graph") };
           } catch (error) {
@@ -246,7 +249,7 @@ function dashboards(
           await cli(folder, msg.action, id);
         else return;
       }
-      await refresh();
+      await refresh(folder);
     } catch (error) {
       report(error);
     } finally {
@@ -385,10 +388,12 @@ function dashboards(
     updateMetrics() {
       for (const entry of open.values()) metrics(entry);
     },
-    updateAll() {
+    updateAll(affected) {
       for (const entry of open.values()) {
+        if (affected && entry.folder && !affected.has(entry.folder.uri.toString()) && members(entry).length)
+          continue;
         if (entry.panel.visible || (entry.folder && !members(entry).length))
-          update(entry).catch(report);
+          update(entry, false, affected).catch(report);
       }
     },
   };

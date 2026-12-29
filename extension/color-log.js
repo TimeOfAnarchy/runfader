@@ -65,7 +65,7 @@ function sgrFilter() {
     return out;
   };
 }
-function colorLog() {
+function colorLog(onClose) {
   let terminal,
     events,
     buffer = '',
@@ -75,26 +75,36 @@ function colorLog() {
     if (opened) events.fire(text);
     else buffer += text;
   }
+  function close() {
+    if (!events) return;
+    opened = false;
+    terminal = undefined;
+    events.dispose();
+    events = undefined;
+    buffer = '';
+    onClose?.();
+  }
+  // VS Code can dispose a terminal before the PTY has even opened.
+  const listener = vscode.window.onDidCloseTerminal((closed) => {
+    if (terminal === closed) close();
+  });
   return {
     show() {
       if (!terminal) {
-        events = new vscode.EventEmitter();
+        const emitter = new vscode.EventEmitter();
+        events = emitter;
         terminal = vscode.window.createTerminal({
           name: 'Runfader · Color Log',
           isTransient: true,
           pty: {
-            onDidWrite: events.event,
+            onDidWrite: emitter.event,
             open() {
+              if (events !== emitter) return;
               opened = true;
               events.fire(buffer);
               buffer = '';
             },
-            close() {
-              opened = false;
-              terminal = undefined;
-              events.dispose();
-              buffer = '';
-            },
+            close: () => { if (events === emitter) close(); },
           },
         });
       }
@@ -109,7 +119,9 @@ function colorLog() {
       write('\x1b[0m\x1b[2J\x1b[H' + filter(header + '\n'));
     },
     dispose() {
+      listener.dispose();
       terminal?.dispose();
+      close();
     },
   };
 }
