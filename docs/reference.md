@@ -118,7 +118,7 @@ The optional CLI fallback skill ships in `skills/runfader/SKILL.md` in the sourc
 
 ### MCP bundle
 
-If your desktop client supports binary MCP bundles, install `runfader-0.14.0.mcpb` from the [GitHub release](https://github.com/TimeOfAnarchy/runfader/releases/tag/v0.14.0). The [MCP Registry listing](https://registry.modelcontextprotocol.io/?q=runfader) is `io.github.TimeOfAnarchy/runfader`. Registries and stores can lag the GitHub release. Compare the download with the matching release's `SHA256SUMS` or `packages[0].fileSha256` in that tag's [server.json](../server.json).
+If your desktop client supports binary MCP bundles, install `runfader-0.14.1.mcpb` from the [GitHub release](https://github.com/TimeOfAnarchy/runfader/releases/tag/v0.14.1). The [MCP Registry listing](https://registry.modelcontextprotocol.io/?q=runfader) is `io.github.TimeOfAnarchy/runfader`. Registries and stores can lag the GitHub release. Compare the download with the matching release's `SHA256SUMS` or `packages[0].fileSha256` in that tag's [server.json](../server.json).
 
 Select **Trusted project folder** when prompted. Use the same root as in VS Code to see the same runs. Ask the client to list project tasks to verify the connection. The bundle starts a local stdio server on Windows x64 or Linux x64 with glibc 2.31 or newer. It includes both executables and needs no separate runtime.
 
@@ -406,6 +406,6 @@ The [project website](https://timeofanarchy.github.io/runfader/) is static. Prev
 ### Packaging a release for the MCP Registry
 
 1. Match the version in `mcpb/manifest.json` to the VS Code extension and CLI. Put the two published CLI archives and their verified `SHA256SUMS` together in a fresh directory.
-2. Run `python scripts/package-mcpb.py dist/0.14.0` with that directory. The script verifies both archives and prints the bundle's SHA-256. It refuses to overwrite an existing bundle.
+2. Run `python scripts/package-mcpb.py dist/0.14.1` with that directory. The script verifies both archives and prints the bundle's SHA-256. It refuses to overwrite an existing bundle.
 3. Check both platforms with a compatible MCP client. Update the version, release URL, icon URL and digest in `server.json`. Upload the tested bundle to the corresponding GitHub release.
 4. After the manifest is on `main`, manually run **Publish Runfader to the MCP Registry** in GitHub Actions. It verifies the public download and authenticates through GitHub OIDC. Each new registry publication needs a new version.

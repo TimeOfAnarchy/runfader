@@ -1,6 +1,6 @@
 [package]
 name = "runfader"
-version = "0.14.0"
+version = "0.14.1"
 edition = "2024"
 description = "Local process manager for the terminal, VS Code and coding agents, with a shared MCP server"
 license = "MIT"

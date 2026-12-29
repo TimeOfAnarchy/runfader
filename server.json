@@ -8,11 +8,11 @@
     "source": "github",
     "id": "1474233087"
   },
-  "version": "0.14.0",
+  "version": "0.14.1",
   "websiteUrl": "https://timeofanarchy.github.io/runfader/",
   "icons": [
     {
-      "src": "https://raw.githubusercontent.com/TimeOfAnarchy/runfader/v0.14.0/extension/media/runfader.png",
+      "src": "https://raw.githubusercontent.com/TimeOfAnarchy/runfader/v0.14.1/extension/media/runfader.png",
       "mimeType": "image/png",
       "sizes": [
         "256x256"
@@ -22,8 +22,8 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/TimeOfAnarchy/runfader/releases/download/v0.14.0/runfader-0.14.0.mcpb",
-      "fileSha256": "688df8f807469852fcf99fb0498c2d2181666da93a3c017f000d840935b202ae",
+      "identifier": "https://github.com/TimeOfAnarchy/runfader/releases/download/v0.14.1/runfader-0.14.1.mcpb",
+      "fileSha256": "6de7cf9db334ead1111253c9d1443a31ef7dd4edc6e8039a3827acc3c58cb0c3",
       "transport": {
         "type": "stdio"
       }

@@ -1,6 +1,6 @@
 # Runfader
 
-[Try the browser demo](https://timeofanarchy.github.io/runfader/) · [Compare token counts](#runfader-vs-codex-exec_command) · [Download 0.14.0](https://github.com/TimeOfAnarchy/runfader/releases/tag/v0.14.0) · [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) · [Connect an agent](#connect-a-coding-agent) · [Reference](docs/reference.md)
+[Try the browser demo](https://timeofanarchy.github.io/runfader/) · [Compare token counts](#runfader-vs-codex-exec_command) · [Download 0.14.1](https://github.com/TimeOfAnarchy/runfader/releases/tag/v0.14.1) · [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=timeofanarchy.runfader) · [Connect an agent](#connect-a-coding-agent) · [Reference](docs/reference.md)
 
 Runfader is a local process manager for your terminal, VS Code and coding agents. See who started a dev server, follow its logs, check CPU and memory, and stop the exact run you selected.
 
@@ -18,8 +18,8 @@ The standalone archive includes the terminal dashboard, CLI and MCP server. Extr
 
 | Platform | Download | Try the demo |
 | --- | --- | --- |
-| Windows x64 | [ZIP](https://github.com/TimeOfAnarchy/runfader/releases/download/v0.14.0/runfader-windows-x86_64.zip) | `.\runfader.exe tui --demo` in PowerShell |
-| Linux x64, glibc 2.31 or newer | [tar.gz](https://github.com/TimeOfAnarchy/runfader/releases/download/v0.14.0/runfader-linux-x86_64.tar.gz) | `./runfader tui --demo` |
+| Windows x64 | [ZIP](https://github.com/TimeOfAnarchy/runfader/releases/download/v0.14.1/runfader-windows-x86_64.zip) | `.\runfader.exe tui --demo` in PowerShell |
+| Linux x64, glibc 2.31 or newer | [tar.gz](https://github.com/TimeOfAnarchy/runfader/releases/download/v0.14.1/runfader-linux-x86_64.tar.gz) | `./runfader tui --demo` |
 
 Press **3** to view the groups, **Enter** to review stopping `dev`, then **y** to apply. The worker stops and the preview stays up for `review`. Press **1**, then **h** to check the HTTP response. **q** cleans up the temporary project.
 
@@ -43,9 +43,9 @@ Search for **Runfader — Agent Task Console** by **TimeOfAnarchy** in Extension
 code --install-extension timeofanarchy.runfader
 ```
 
-For the exact 0.14.0 build, choose **Extensions: Install from VSIX…** and select the package for the workspace host. Both packages include the native executable.
+For the exact 0.14.1 build, choose **Extensions: Install from VSIX…** and select the package for the workspace host. Both packages include the native executable.
 
-[Windows x64 VSIX](https://github.com/TimeOfAnarchy/runfader/releases/download/v0.14.0/runfader-win32-x64-0.14.0.vsix) · [Linux x64 VSIX](https://github.com/TimeOfAnarchy/runfader/releases/download/v0.14.0/runfader-linux-x64-0.14.0.vsix)
+[Windows x64 VSIX](https://github.com/TimeOfAnarchy/runfader/releases/download/v0.14.1/runfader-win32-x64-0.14.1.vsix) · [Linux x64 VSIX](https://github.com/TimeOfAnarchy/runfader/releases/download/v0.14.1/runfader-linux-x64-0.14.1.vsix)
 
 1. Choose **Runfader: Get Started** for an interactive walkthrough with a real preview and a worker.
 2. Open a trusted folder and select **Runfader** in the Activity Bar. **Run a task…** discovers VS Code tasks, package scripts, Python entry points, Makefile targets and Docker Compose services.
@@ -64,7 +64,7 @@ Choose one setup method for each client in a trusted project. Runfader can run p
 
 Reopen the client in that folder and approve the server if prompted. Review the machine-specific paths before committing. Connect again after an upgrade to select the new executable.
 
-For clients that support binary MCP bundles, install the [0.14.0 MCPB](https://github.com/TimeOfAnarchy/runfader/releases/download/v0.14.0/runfader-0.14.0.mcpb) and select **Trusted project folder**. For other clients, use **Runfader: Copy MCP Configuration** or [configure stdio manually](docs/reference.md#agents).
+For clients that support binary MCP bundles, install the [0.14.1 MCPB](https://github.com/TimeOfAnarchy/runfader/releases/download/v0.14.1/runfader-0.14.1.mcpb) and select **Trusted project folder**. For other clients, use **Runfader: Copy MCP Configuration** or [configure stdio manually](docs/reference.md#agents).
 
 Try asking your agent *“What tasks can I run here? Start the web preview and tell me which port it opens.”* Use the same project root in all clients to share run IDs and logs.
 

@@ -2,7 +2,7 @@
   "name": "runfader",
   "displayName": "Runfader — Agent Task Console",
   "description": "Track dev servers across VS Code and the terminal. See logs, CPU and memory, and take over a preview started by Codex or Claude Code.",
-  "version": "0.14.0",
+  "version": "0.14.1",
   "icon": "media/runfader.png",
   "publisher": "timeofanarchy",
   "license": "MIT",

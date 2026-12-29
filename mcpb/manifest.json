@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "runfader",
   "display_name": "Runfader",
-  "version": "0.14.0",
+  "version": "0.14.1",
   "description": "Run dev servers, inspect logs and share tasks across your terminal, VS Code and coding agents.",
   "long_description": "Use one project folder across your MCP client, terminal and VS Code. Run a test with check, inspect failures with summary or use wait_group to monitor a stack. Keep a temporary preview running by taking it over from your terminal or the editor.\n\nIncludes binaries for Windows x64 and Linux x64 (glibc 2.31 or newer). Choose a trusted project. Commands run with your local permissions and the MCP client can receive process logs. The selected folder scopes tracking and provides no sandbox.",
   "author": {
